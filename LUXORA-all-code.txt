@@ -1,0 +1,2358 @@
+
+
+===== .env.example =====
+
+DATABASE_URL=
+APP_URL=http://localhost:3000
+CRON_SECRET=
+RAZORPAY_KEY_ID=
+RAZORPAY_KEY_SECRET=
+RAZORPAY_WEBHOOK_SECRET=
+CLOUDINARY_CLOUD_NAME=
+CLOUDINARY_API_KEY=
+CLOUDINARY_API_SECRET=
+EMAIL_API_KEY=
+EMAIL_FROM=
+RATE_LIMIT_REDIS_URL=
+RATE_LIMIT_REDIS_TOKEN=
+
+
+===== ARCHITECTURE.md =====
+
+# LUXORA architecture
+
+Next.js App Router + TypeScript, one deployable app on Vercel.
+
+```
+src/app/(store)    public pages and policies
+src/app/(account)  login, dashboard, orders, wishlist
+src/app/admin      protected dashboard
+src/app/api        REST routes, Razorpay webhook, cron
+src/server         auth, pricing, orders, payments (server only)
+src/components     design system
+```
+
+## Rules
+- Prices, discounts, tax and shipping are calculated only on the server.
+- Sessions: random token in an HttpOnly, Secure, SameSite=Lax cookie; only its hash is stored. Argon2id for passwords.
+- Every admin handler checks the role itself, not only middleware.
+- Writes check Origin (CSRF), validate with Zod and are rate limited through a shared store.
+- Stock is reserved with a conditional update inside a transaction and released by cron if payment lapses.
+- Payment is confirmed only after signature verification and a matching amount and order. The webhook is idempotent.
+- A late payment on an expired order is re-checked for stock, otherwise refunded.
+- COD orders start at PLACED.
+
+## Phases (each tested before the next)
+1. Architecture and schema
+2. Setup, design system, authentication
+3. Catalogue, search, product pages
+4. Cart, coupons, checkout
+5. Razorpay, COD, orders
+6. Admin dashboard
+7. Content pages, SEO, security, tests, handover guides
+
+## Still needed in migrations
+CHECK constraints: stock >= 0, quantity > 0, rating 1 to 5.
+
+
+===== README.md =====
+
+# LUXORA setup (Node 20+)
+1. Copy .env.example to .env; set DATABASE_URL and APP_URL.
+2. npm install
+3. npm run db:push
+4. npm run typecheck && npm run dev
+Production also needs the RATE_LIMIT_REDIS_* values (Upstash).
+Email links: set EMAIL_API_KEY (Resend) and EMAIL_FROM (a sender on a verified domain).
+Sample products for testing: npm run db:seed
+Razorpay: set the three RAZORPAY_* values and CRON_SECRET. Add a webhook to /api/razorpay-webhook (events payment.captured, order.paid).
+
+
+===== docs/ADMIN-GUIDE.md =====
+
+# Admin guide
+- First admin: register, then npm run make-admin -- email. Open /admin.
+- Products: add, then add a variant and images, then tick "Visible". Untick to remove.
+- Settings: homepage text, logo and image links, contact details, coupons, delivery zones, GST rates. New products need their tax rate applied here by category.
+- Orders: move through statuses; add courier and tracking when shipping. Check any "refund failed" or "refund pending" in the Razorpay dashboard.
+- Customers: edit or block. Contact messages: read in the database (npx prisma studio).
+
+
+===== docs/HANDOVER.md =====
+
+# Handover
+## Client supplies
+Legal name, GSTIN, policy details, products and photos, tax rates, delivery zones; Razorpay, Cloudinary, Resend, Upstash, database, hosting and domain accounts in their own name.
+## Before launch
+Replace drafts in src/server/pages.ts. Remove sample products, zone and coupon. Complete a Razorpay test-mode order, then one small live order and refund.
+## Not built
+Order emails; customer cancellation and return requests; profile and address editing; review submission and moderation; category editing; image deletion and file upload for logo/banners; admin search and paging; contact message screen; Framer Motion transitions and Lucide icons; editorial photography; Content-Security-Policy; external error monitoring; browser and integration tests.
+
+
+===== docs/INSTALL.md =====
+
+# Installation and deployment
+1. Node 22, a PostgreSQL database. Copy .env.example to .env and fill it in.
+2. npm install, npm run db:push
+3. npx prisma db execute --file prisma/constraints.sql --schema prisma/schema.prisma
+4. npm test, npm run typecheck, npm run build, npm audit
+5. Vercel (paid plan): import the repository, add all env values, set APP_URL to the exact live https address, add the domain.
+6. Razorpay: webhook to APP_URL/api/razorpay-webhook (payment.captured, order.paid); enable auto capture.
+7. Before real customers: switch from db push to Prisma migrations, turn on database backups and test a restore.
+Never run db:seed on the live database.
+
+
+===== next.config.mjs =====
+
+const headers = [
+  ["X-Content-Type-Options", "nosniff"],
+  ["X-Frame-Options", "DENY"],
+  ["Referrer-Policy", "strict-origin-when-cross-origin"],
+  ["Strict-Transport-Security", "max-age=63072000"],
+  ["Permissions-Policy", "camera=(), microphone=(), geolocation=()"],
+].map(([key, value]) => ({ key, value }));
+export default { experimental: { serverActions: { bodySizeLimit: "4mb" } }, headers: async () => [{ source: "/:path*", headers }] };
+
+
+===== package.json =====
+
+{"name":"luxora","private":true,
+"scripts":{"dev":"next dev","build":"prisma generate && next build","start":"next start","db:push":"prisma db push","make-admin":"node --env-file=.env scripts/make-admin.mjs","db:seed":"node --env-file=.env prisma/seed.mjs","typecheck":"tsc --noEmit","test":"node --experimental-strip-types --test tests/pricing.test.ts tests/signature.test.ts"},
+"dependencies":{"next":"^15.5.9","react":"^19.2.3","react-dom":"^19.2.3","@prisma/client":"^6","@node-rs/argon2":"^2","zod":"^3.23"},
+"devDependencies":{"prisma":"^6","typescript":"^5","@types/node":"^22","@types/react":"^19","@types/react-dom":"^19","tailwindcss":"^4","@tailwindcss/postcss":"^4"}}
+
+
+===== postcss.config.mjs =====
+
+export default { plugins: { "@tailwindcss/postcss": {} } };
+
+
+===== prisma/constraints.sql =====
+
+ALTER TABLE "ProductVariant" ADD CONSTRAINT stock_not_negative CHECK (stock >= 0);
+ALTER TABLE "CartItem" ADD CONSTRAINT cart_quantity_positive CHECK (quantity > 0);
+ALTER TABLE "Review" ADD CONSTRAINT rating_range CHECK (rating BETWEEN 1 AND 5);
+
+
+===== prisma/schema.prisma =====
+
+// Prisma 6. All money is stored as integer paise.
+generator client {
+  provider = "prisma-client-js"
+}
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role { CUSTOMER STAFF ADMIN }
+enum TokenType { VERIFY_EMAIL RESET_PASSWORD }
+enum OrderStatus { PENDING_PAYMENT PLACED PAYMENT_CONFIRMED PROCESSING SHIPPED OUT_FOR_DELIVERY DELIVERED CANCELLED REFUNDED }
+enum PaymentMethod { RAZORPAY COD }
+enum PaymentStatus { PENDING AUTHORIZED PAID FAILED PARTIALLY_REFUNDED REFUNDED }
+enum RefundStatus { PENDING PROCESSED FAILED }
+enum CouponType { PERCENT FLAT FREE_SHIPPING }
+
+model User {
+  id              String    @id @default(cuid())
+  email           String    @unique // lowercase before saving
+  name            String
+  phone           String?
+  passwordHash    String
+  role            Role      @default(CUSTOMER)
+  emailVerifiedAt DateTime?
+  disabledAt      DateTime?
+  createdAt       DateTime  @default(now())
+  sessions        Session[]
+  tokens          AuthToken[]
+  addresses       Address[]
+  orders          Order[]
+  reviews         Review[]
+  wishlist        WishlistItem[]
+  cart            Cart?
+}
+
+model Session {
+  id        String   @id @default(cuid())
+  tokenHash String   @unique
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+  @@index([userId])
+}
+
+model AuthToken {
+  id        String    @id @default(cuid())
+  tokenHash String    @unique
+  type      TokenType
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+  usedAt    DateTime?
+}
+
+model Address {
+  id       String  @id @default(cuid())
+  userId   String
+  user     User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  fullName String
+  phone    String
+  line1    String
+  line2    String?
+  landmark String?
+  city     String
+  state    String
+  pincode  String
+  @@index([userId])
+}
+
+model Category {
+  id       String     @id @default(cuid())
+  name     String
+  slug     String     @unique
+  imageUrl String?
+  parentId String?
+  parent   Category?  @relation("Tree", fields: [parentId], references: [id])
+  children Category[] @relation("Tree")
+  products Product[]
+}
+
+model TaxClass {
+  id       String    @id @default(cuid())
+  name     String    @unique
+  rateBps  Int // 100 bps = 1%, set by the business owner
+  hsnCode  String?
+  products Product[]
+}
+
+model Product {
+  id          String           @id @default(cuid())
+  name        String
+  slug        String           @unique
+  description String
+  categoryId  String
+  category    Category         @relation(fields: [categoryId], references: [id])
+  taxClassId  String?
+  taxClass    TaxClass?        @relation(fields: [taxClassId], references: [id])
+  isFeatured  Boolean          @default(false)
+  isActive    Boolean          @default(true) // "delete" = deactivate
+  createdAt   DateTime         @default(now())
+  images      ProductImage[]
+  variants    ProductVariant[]
+  reviews     Review[]
+  wishlist    WishlistItem[]
+  @@index([categoryId, isActive])
+}
+
+model ProductImage {
+  id        String  @id @default(cuid())
+  productId String
+  product   Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  url       String
+  publicId  String
+  alt       String
+  position  Int     @default(0)
+}
+
+// Every product has at least one variant, which carries SKU, price and stock.
+model ProductVariant {
+  id         String     @id @default(cuid())
+  productId  String
+  product    Product    @relation(fields: [productId], references: [id])
+  sku        String     @unique
+  size       String?
+  colour     String?
+  mrpPaise   Int
+  pricePaise Int
+  stock      Int        @default(0)
+  lowStockAt Int        @default(5)
+  isActive   Boolean    @default(true)
+  cartItems  CartItem[]
+  orderItems OrderItem[]
+  @@index([pricePaise])
+}
+
+model Review {
+  id        String   @id @default(cuid())
+  productId String
+  product   Product  @relation(fields: [productId], references: [id])
+  userId    String
+  user      User     @relation(fields: [userId], references: [id])
+  rating    Int
+  body      String
+  approved  Boolean  @default(false)
+  createdAt DateTime @default(now())
+  @@unique([productId, userId])
+}
+
+model WishlistItem {
+  userId    String
+  productId String
+  user      User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  product   Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  @@id([userId, productId])
+}
+
+model Cart {
+  id     String     @id @default(cuid())
+  userId String     @unique
+  user   User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  items  CartItem[]
+}
+
+model CartItem {
+  cartId    String
+  variantId String
+  cart      Cart           @relation(fields: [cartId], references: [id], onDelete: Cascade)
+  variant   ProductVariant @relation(fields: [variantId], references: [id])
+  quantity  Int
+  @@id([cartId, variantId])
+}
+
+model Coupon {
+  id             String     @id @default(cuid())
+  code           String     @unique
+  type           CouponType
+  value          Int // bps for PERCENT, paise for FLAT
+  minOrderPaise  Int        @default(0)
+  maxOffPaise    Int?
+  usageLimit     Int?
+  perUserLimit   Int        @default(1)
+  usedCount      Int        @default(0)
+  startsAt       DateTime
+  endsAt         DateTime
+  isActive       Boolean    @default(true)
+  orders         Order[]
+}
+
+model ShippingZone {
+  id             String   @id @default(cuid())
+  name           String
+  pinPrefixes    String[] // longest matching prefix wins
+  feePaise       Int
+  freeAbovePaise Int?
+  codAllowed     Boolean  @default(true)
+  codFeePaise    Int      @default(0)
+  etaDays        Int
+}
+
+model Order {
+  id              String        @id @default(cuid())
+  number          String        @unique
+  idempotencyKey  String        @unique // blocks duplicate submits
+  userId          String
+  user            User          @relation(fields: [userId], references: [id])
+  status          OrderStatus   @default(PENDING_PAYMENT)
+  paymentMethod   PaymentMethod
+  subtotalPaise   Int
+  discountPaise   Int
+  shippingPaise   Int
+  taxPaise        Int
+  totalPaise      Int
+  couponId        String?
+  coupon          Coupon?       @relation(fields: [couponId], references: [id])
+  shippingAddress Json // snapshot
+  billingAddress  Json // snapshot
+  trackingNumber  String?
+  courier         String?
+  reservedUntil   DateTime? // unpaid stock is released after this
+  createdAt       DateTime      @default(now())
+  items           OrderItem[]
+  payments        Payment[]
+  history         OrderEvent[]
+  @@index([userId, createdAt])
+  @@index([status])
+}
+
+model OrderItem {
+  id             String         @id @default(cuid())
+  orderId        String
+  order          Order          @relation(fields: [orderId], references: [id])
+  variantId      String
+  variant        ProductVariant @relation(fields: [variantId], references: [id])
+  name           String // snapshot
+  sku            String
+  unitPricePaise Int
+  taxRateBps     Int
+  quantity       Int
+}
+
+model OrderEvent {
+  id        String      @id @default(cuid())
+  orderId   String
+  order     Order       @relation(fields: [orderId], references: [id])
+  status    OrderStatus
+  note      String?
+  actorId   String?
+  createdAt DateTime    @default(now())
+}
+
+model Payment {
+  id                String        @id @default(cuid())
+  orderId           String
+  order             Order         @relation(fields: [orderId], references: [id])
+  status            PaymentStatus @default(PENDING)
+  amountPaise       Int
+  razorpayOrderId   String?       @unique
+  razorpayPaymentId String?       @unique
+  createdAt         DateTime      @default(now())
+  refunds           Refund[]
+}
+
+model Refund {
+  id               String       @id @default(cuid())
+  paymentId        String
+  payment          Payment      @relation(fields: [paymentId], references: [id])
+  amountPaise      Int
+  status           RefundStatus @default(PENDING)
+  razorpayRefundId String?      @unique
+  createdAt        DateTime     @default(now())
+}
+
+model WebhookEvent {
+  id         String   @id // Razorpay event id: processed once
+  type       String
+  receivedAt DateTime @default(now())
+}
+
+model SiteSetting {
+  key   String @id // homepage, logo, contact, banners, cod
+  value Json
+}
+
+model NewsletterSubscriber {
+  email     String   @id
+  createdAt DateTime @default(now())
+}
+
+model ContactMessage {
+  id        String   @id @default(cuid())
+  name      String
+  email     String
+  message   String
+  createdAt DateTime @default(now())
+}
+
+
+===== prisma/seed.mjs =====
+
+// Sample data for testing only. Remove before launch.
+import { PrismaClient } from "@prisma/client";
+const db = new PrismaClient();
+const items = [["Bags", "Sample Leather Tote", 8999], ["Watches", "Sample Classic Watch", 12499], ["Apparel", "Sample Silk Shirt", 4599]];
+for (const [category, name, price] of items) {
+  const c = await db.category.upsert({ where: { slug: category.toLowerCase() }, update: {}, create: { name: category, slug: category.toLowerCase() } });
+  const slug = name.toLowerCase().replaceAll(" ", "-");
+  await db.product.upsert({ where: { slug }, update: {}, create: { name, slug, description: "Sample product for testing.", categoryId: c.id,
+    variants: { create: ["Black", "Ivory"].map((colour) => ({ sku: `${slug}-${colour}`.toUpperCase(), colour, mrpPaise: price * 120, pricePaise: price * 100, stock: 10 })) } } });
+}
+await db.$disconnect();
+
+// Sample delivery zone and coupon.
+const again = new PrismaClient();
+await again.shippingZone.upsert({ where: { id: "sample" }, update: {}, create: { id: "sample", name: "Sample: all India", pinPrefixes: ["1","2","3","4","5","6","7","8"], feePaise: 14900, freeAbovePaise: 500000, etaDays: 5 } });
+await again.coupon.upsert({ where: { code: "WELCOME10" }, update: {}, create: { code: "WELCOME10", type: "PERCENT", value: 1000, maxOffPaise: 100000, startsAt: new Date(), endsAt: new Date(Date.now() + 90 * 864e5) } });
+await again.$disconnect();
+
+
+===== scripts/make-admin.mjs =====
+
+import { PrismaClient } from "@prisma/client";
+const db = new PrismaClient();
+const email = process.argv[2]?.toLowerCase();
+if (!email) throw new Error("Usage: npm run make-admin -- you@example.com");
+await db.user.update({ where: { email }, data: { role: "ADMIN" } });
+console.log(`${email} is now an admin`);
+await db.$disconnect();
+
+
+===== src/app/about/page.tsx =====
+
+import { getSite } from "@/server/site";
+export const metadata = { title: "About us | LUXORA" };
+
+export default async function About() {
+  const site = await getSite();
+  return (<div className="mx-auto max-w-prose"><h1 className="text-3xl">About LUXORA</h1><p className="mt-4 whitespace-pre-line">{site.story || "Experience Premium Shopping."}</p></div>);
+}
+
+
+===== src/app/account/page.tsx =====
+
+import EmailForm from "@/components/EmailForm";
+import { requireUser } from "@/server/auth";
+export default async function Account() {
+  const user = await requireUser();
+  return (<>
+    <h1 className="text-3xl">{user.name}</h1>
+    <p className="my-4 text-smoke">{user.email}</p>
+    {!user.emailVerifiedAt && <EmailForm action="send" />}
+    <a className="mb-4 block underline" href="/orders">My orders</a>
+    <form action="/api/auth/logout" method="post"><button className="btn">Log out</button></form>
+  </>);
+}
+
+
+===== src/app/admin/customers/page.tsx =====
+
+import { db } from "@/server/db";
+import { requireAdmin } from "@/server/auth";
+import { rupees } from "@/server/catalog";
+import { saveCustomer } from "@/server/settings-actions";
+
+export default async function Customers() {
+  await requireAdmin();
+  const list = await db.user.findMany({ where: { role: "CUSTOMER" }, orderBy: { createdAt: "desc" }, take: 100, include: { orders: { orderBy: { createdAt: "desc" } } } });
+  return (<>
+    <h1 className="text-3xl">Customers</h1>
+    {list.map((u) => (
+      <form key={u.id} action={saveCustomer.bind(null, u.id)} className="my-6 max-w-xl border-b border-gold pb-4">
+        <p>{u.email}</p>
+        <input className="field" name="name" defaultValue={u.name} aria-label="Name" />
+        <input className="field" name="phone" defaultValue={u.phone ?? ""} aria-label="Phone" />
+        <details><summary>{u.orders.length} orders</summary>{u.orders.map((o) => <p key={o.id}>{o.number}, {rupees(o.totalPaise)}, {o.status}</p>)}</details>
+        <label className="block"><input type="checkbox" name="disabled" defaultChecked={!!u.disabledAt} /> Block account</label>
+        <button className="btn">Save customer</button>
+      </form>
+    ))}
+  </>);
+}
+
+
+===== src/app/admin/orders/page.tsx =====
+
+import { db } from "@/server/db";
+import { requireAdmin } from "@/server/auth";
+import { rupees } from "@/server/catalog";
+import { setStatus } from "@/server/admin-actions";
+import { nextStatuses } from "@/server/status";
+
+const label = (s: string) => s.replaceAll("_", " ").toLowerCase();
+
+export default async function AdminOrders() {
+  await requireAdmin();
+  const orders = await db.order.findMany({ orderBy: { createdAt: "desc" }, take: 100, include: { items: true, user: true, payments: { include: { refunds: true } } } });
+  return (<>
+    <h1 className="text-3xl">Orders</h1>
+    {orders.map((o) => {
+      const a = o.shippingAddress as Record<string, string>;
+      return (
+        <article key={o.id} className="my-6 border-b border-gold pb-4">
+          <h2 className="text-xl">{o.number}, {rupees(o.totalPaise)}, {label(o.status)}</h2>
+          <p>{a.fullName}, {a.phone}, {[a.line1, a.line2, a.landmark, a.city, a.state, a.pincode].filter(Boolean).join(", ")}</p>
+          <p>{o.user.email}. {o.items.map((i) => `${i.quantity} × ${i.name} (${i.sku})`).join("; ")}</p>
+          <p>Payment: {o.paymentMethod}, {label(o.payments[0]?.status ?? "none")}{o.payments[0]?.refunds.map((r) => `. Refund ${label(r.status)}`)}</p>
+          {nextStatuses(o.status).length > 0 && (
+            <form key={o.status} action={setStatus.bind(null, o.id)} className="grid max-w-xl grid-cols-2 gap-3">
+              <select className="field col-span-2" name="status" aria-label="New status">{nextStatuses(o.status).map((s) => <option key={s} value={s}>{label(s)}</option>)}</select>
+              <input className="field" name="courier" placeholder="Courier" aria-label="Courier" />
+              <input className="field" name="tracking" placeholder="Tracking number" aria-label="Tracking number" />
+              <button className="btn col-span-2">Update order</button>
+            </form>
+          )}
+        </article>
+      );
+    })}
+  </>);
+}
+
+
+===== src/app/admin/page.tsx =====
+
+import Link from "next/link";
+import { db } from "@/server/db";
+import { requireAdmin } from "@/server/auth";
+import { rupees } from "@/server/catalog";
+
+export default async function Admin() {
+  await requireAdmin();
+  const [revenue, orders, customers, products, pending, low] = await Promise.all([
+    db.payment.aggregate({ where: { status: "PAID", order: { status: { notIn: ["CANCELLED", "REFUNDED"] } } }, _sum: { amountPaise: true } }),
+    db.order.count(),
+    db.user.count({ where: { role: "CUSTOMER" } }),
+    db.product.count(),
+    db.order.count({ where: { status: { in: ["PLACED", "PAYMENT_CONFIRMED", "PROCESSING"] } } }),
+    db.productVariant.findMany({ where: { isActive: true, stock: { lte: db.productVariant.fields.lowStockAt } }, include: { product: true }, take: 50 }),
+  ]);
+  const stats = [["Revenue", rupees(revenue._sum.amountPaise ?? 0)], ["Orders", orders], ["Customers", customers], ["Products", products], ["Pending orders", pending], ["Low stock", low.length]];
+  return (<>
+    <h1 className="text-3xl">Admin</h1>
+    <nav className="my-4 flex gap-6 underline"><Link href="/admin/products">Products</Link><Link href="/admin/orders">Orders</Link><Link href="/admin/customers">Customers</Link><Link href="/admin/settings">Settings</Link></nav>
+    <dl className="grid grid-cols-2 gap-4 md:grid-cols-3">{stats.map(([k, v]) => <div key={k} className="border border-gold p-4"><dt>{k}</dt><dd className="text-2xl">{v}</dd></div>)}</dl>
+    <ul className="mt-6">{low.map((v) => <li key={v.id}><Link href={`/admin/products/${v.productId}`}>{v.product.name}, {v.sku}: {v.stock} left</Link></li>)}</ul>
+  </>);
+}
+
+
+===== src/app/admin/products/[id]/page.tsx =====
+
+import { notFound } from "next/navigation";
+import ProductForm from "@/components/ProductForm";
+import { db } from "@/server/db";
+import { requireAdmin } from "@/server/auth";
+import { addImage, saveVariant } from "@/server/admin-actions";
+
+export default async function EditProduct({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<{ error?: string }> }) {
+  await requireAdmin();
+  const { id } = await params;
+  const { error } = await searchParams;
+  const p = await db.product.findUnique({ where: { id }, include: { category: true, images: true, variants: true } });
+  if (!p) notFound();
+  return (<>
+    <h1 className="text-3xl">{p.name}</h1>
+    {error && <p role="alert">{error.slice(0, 160)}</p>}
+    <ProductForm product={p} />
+    <h2 className="text-2xl">Variants and stock</h2>
+    {[...p.variants, null].map((v) => (
+      <form key={v ? `${v.id}-${v.stock}` : "new"} action={saveVariant.bind(null, p.id, v?.id ?? null)} className="my-4 grid grid-cols-2 gap-3 border-b border-gold pb-4 md:grid-cols-6">
+        {([["sku", "SKU", v?.sku], ["size", "Size", v?.size], ["colour", "Colour", v?.colour], ["mrp", "MRP ₹", v && v.mrpPaise / 100], ["price", "Price ₹", v && v.pricePaise / 100], ["stock", "Stock", v?.stock]] as const).map(([n, label, value]) => (
+          <label key={n}>{label}<input className="field" name={n} defaultValue={value ?? ""} /></label>
+        ))}
+        <button className="btn col-span-2 md:col-span-6">{v ? "Save variant" : "Add variant"}</button>
+      </form>
+    ))}
+    <h2 className="text-2xl">Images</h2>
+    <div className="flex flex-wrap gap-2">{p.images.map((i) => <img key={i.id} src={i.url} alt={i.alt} className="w-24" />)}</div>
+    <form action={addImage.bind(null, p.id)} className="max-w-xl space-y-3"><input className="field" type="file" name="image" accept="image/jpeg,image/png,image/webp" aria-label="Product image" required /><button className="btn">Upload image</button></form>
+  </>);
+}
+
+
+===== src/app/admin/products/page.tsx =====
+
+import Link from "next/link";
+import ProductForm from "@/components/ProductForm";
+import { db } from "@/server/db";
+import { requireAdmin } from "@/server/auth";
+
+export default async function Products({ searchParams }: { searchParams: Promise<{ error?: string }> }) {
+  await requireAdmin();
+  const { error } = await searchParams;
+  const list = await db.product.findMany({ orderBy: { createdAt: "desc" }, take: 200 });
+  return (<>
+    <h1 className="text-3xl">Products</h1>
+    {error && <p role="alert">{error.slice(0, 160)}</p>}
+    <details><summary>Add a product (hidden until you make it visible)</summary><ProductForm /></details>
+    <ul className="mt-4 space-y-2">{list.map((p) => <li key={p.id}><Link className="underline" href={`/admin/products/${p.id}`}>{p.name}</Link>{!p.isActive && " (hidden)"}</li>)}</ul>
+  </>);
+}
+
+
+===== src/app/admin/settings/page.tsx =====
+
+import { db } from "@/server/db";
+import { requireAdmin } from "@/server/auth";
+import { rupees } from "@/server/catalog";
+import { getSite, siteFields } from "@/server/site";
+import { deleteZone, saveCoupon, saveSite, saveTax, saveZone, stopCoupon } from "@/server/settings-actions";
+
+const input = (name: string, label: string, type = "text", value = "") => <label key={name} className="block">{label}<input className="field" name={name} type={type} step="any" defaultValue={value} /></label>;
+
+export default async function Settings({ searchParams }: { searchParams: Promise<{ error?: string }> }) {
+  await requireAdmin();
+  const { error } = await searchParams;
+  const [site, coupons, zones, taxes, categories] = await Promise.all([getSite(), db.coupon.findMany(), db.shippingZone.findMany(), db.taxClass.findMany(), db.category.findMany()]);
+  return (
+    <div className="mx-auto max-w-xl space-y-10">
+      <h1 className="text-3xl">Store settings</h1>
+      {error && <p role="alert">{error.slice(0, 160)}</p>}
+      <form action={saveSite}><h2 className="text-2xl">Homepage, logo and contact</h2>{Object.entries(siteFields).map(([k, l]) => input(k, l, "text", site[k as keyof typeof siteFields]))}<button className="btn">Save content</button></form>
+      <section>
+        <h2 className="text-2xl">Coupons</h2>
+        {coupons.map((c) => <form key={c.id} action={stopCoupon.bind(null, c.id)}>{c.code}, used {c.usedCount} {c.isActive ? <button className="underline">Stop</button> : "(stopped)"}</form>)}
+        <form action={saveCoupon}>
+          {input("code", "Code")}
+          <label className="block">Type<select className="field" name="type"><option value="PERCENT">Percent off</option><option value="FLAT">Rupees off</option><option value="FREE_SHIPPING">Free delivery</option></select></label>
+          {input("value", "Value (percent or ₹)", "number")}{input("min", "Minimum order ₹", "number")}{input("cap", "Maximum discount ₹", "number")}{input("limit", "Total uses allowed", "number")}{input("ends", "Last day", "date")}
+          <button className="btn">Save coupon</button>
+        </form>
+      </section>
+      <section>
+        <h2 className="text-2xl">Delivery zones</h2>
+        {zones.map((z) => <form key={z.id} action={deleteZone.bind(null, z.id)}>{z.name}: PIN {z.pinPrefixes.join(", ")}, {rupees(z.feePaise)} <button className="underline">Delete</button></form>)}
+        <form action={saveZone}>
+          {input("name", "Zone name (reuse a name to edit it)")}{input("prefixes", "PIN prefixes, comma separated")}{input("fee", "Delivery fee ₹", "number")}{input("free", "Free above ₹", "number")}{input("codFee", "COD fee ₹", "number")}{input("days", "Delivery days", "number")}
+          <label className="block"><input type="checkbox" name="cod" defaultChecked /> Allow Cash on Delivery</label>
+          <button className="btn">Save zone</button>
+        </form>
+      </section>
+      <section>
+        <h2 className="text-2xl">Tax rates</h2>
+        {taxes.map((t) => <p key={t.id}>{t.name}: {t.rateBps / 100}%</p>)}
+        <form action={saveTax}>
+          {input("name", "Name")}{input("rate", "GST %", "number")}{input("hsn", "HSN code")}
+          <label className="block">Apply to all products now in<select className="field" name="category"><option value="">None</option>{categories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}</select></label>
+          <button className="btn">Save tax rate</button>
+        </form>
+      </section>
+    </div>
+  );
+}
+
+
+===== src/app/api/auth/[action]/route.ts =====
+
+import { NextResponse, after } from "next/server";
+import { hash, verify } from "@node-rs/argon2";
+import { z } from "zod";
+import { db } from "@/server/db";
+import { createSession, destroySession } from "@/server/auth";
+import { allowed } from "@/server/limit";
+import { sendLink } from "@/server/email";
+
+const email = z.string().trim().toLowerCase().email().max(254);
+const password = z.string().min(10).max(128);
+const login = z.object({ email, password: z.string().max(128) });
+const register = z.object({
+  email, password,
+  name: z.string().trim().min(2).max(80),
+  phone: z.string().regex(/^[6-9]\d{9}$/),
+});
+const fail = (error: string, status = 400) => NextResponse.json({ error }, { status });
+
+export async function POST(req: Request, ctx: { params: Promise<{ action: string }> }) {
+  const { action } = await ctx.params;
+  const app = new URL(process.env.APP_URL ?? "http://localhost:3000").origin;
+  if (req.headers.get("origin") !== app) return fail("Request blocked.", 403);
+  if (action === "logout") {
+    await destroySession();
+    return NextResponse.redirect(new URL("/login", app), 303);
+  }
+  const ip = req.headers.get("x-forwarded-for")?.split(",")[0] ?? "local";
+  if (!(await allowed(`auth:${ip}`))) return fail("Too many attempts. Try again in 10 minutes.", 429);
+  const body = await req.json().catch(() => null);
+
+  if (action === "register") {
+    const p = register.safeParse(body);
+    if (!p.success) return fail("Check your name, email, 10-digit mobile number and password (10+ characters).");
+    const { password: pw, ...data } = p.data;
+    if (await db.user.findUnique({ where: { email: data.email } })) return fail("That email can't be registered. Try logging in.");
+    const user = await db.user.create({ data: { ...data, passwordHash: await hash(pw) } });
+    await createSession(user.id);
+    after(() => sendLink(user, "VERIFY_EMAIL"));
+    return NextResponse.json({ ok: true });
+  }
+  if (action === "login") {
+    const p = login.safeParse(body);
+    if (!p.success) return fail("Email or password is incorrect.", 401);
+    if (!(await allowed(`login:${p.data.email}`))) return fail("Too many attempts. Try again in 10 minutes.", 429);
+    const user = await db.user.findUnique({ where: { email: p.data.email } });
+    const ok = user ? await verify(user.passwordHash, p.data.password) : (await hash(p.data.password), false);
+    if (!user || !ok || user.disabledAt) return fail("Email or password is incorrect.", 401);
+    await createSession(user.id);
+    return NextResponse.json({ ok: true });
+  }
+  return fail("Not found.", 404);
+}
+
+
+===== src/app/api/cron/route.ts =====
+
+import { releaseExpired } from "@/server/payments";
+
+export async function GET(req: Request) {
+  const secret = process.env.CRON_SECRET;
+  if (!secret || req.headers.get("authorization") !== `Bearer ${secret}`) return new Response("Unauthorized", { status: 401 });
+  return Response.json({ released: await releaseExpired() });
+}
+
+
+===== src/app/api/email/[action]/route.ts =====
+
+import { NextResponse, after } from "next/server";
+import { hash } from "@node-rs/argon2";
+import { z } from "zod";
+import { db } from "@/server/db";
+import { currentUser } from "@/server/auth";
+import { allowed } from "@/server/limit";
+import { emailOn, sendLink, sha } from "@/server/email";
+
+const reply = (message: string, status = 200) => NextResponse.json(status < 400 ? { message } : { error: message }, { status });
+
+export async function POST(req: Request, ctx: { params: Promise<{ action: string }> }) {
+  const { action } = await ctx.params;
+  if (req.headers.get("origin") !== new URL(process.env.APP_URL ?? "http://localhost:3000").origin) return reply("Request blocked.", 403);
+  const ip = req.headers.get("x-forwarded-for")?.split(",")[0] ?? "local";
+  if (!(await allowed(`email:${ip}`))) return reply("Too many attempts. Try again in 10 minutes.", 429);
+  const body = await req.json().catch(() => ({}));
+  if (!emailOn()) return reply("Email isn't set up on this store yet.", 503);
+
+  if (action === "forgot") {
+    const p = z.string().trim().toLowerCase().email().safeParse(body?.email);
+    if (!p.success) return reply("Enter a valid email address.", 400);
+    if (await allowed(`forgot:${p.data}`, 3)) {
+      after(async () => {
+        const user = await db.user.findUnique({ where: { email: p.data } });
+        if (user && !user.disabledAt) await sendLink(user, "RESET_PASSWORD");
+      });
+    }
+    return reply("If that email has an account, a reset link is on its way.");
+  }
+  if (action === "send") {
+    const user = await currentUser();
+    if (!user) return reply("Log in first.", 401);
+    if (!(await allowed(`verify:${user.id}`, 3))) return reply("Try again in 10 minutes.", 429);
+    await sendLink(user, "VERIFY_EMAIL");
+    return reply("Check your inbox.");
+  }
+
+  if (action !== "reset" && action !== "verify") return reply("Not found.", 404);
+  const t = await db.authToken.findUnique({ where: { tokenHash: sha(String(body?.token ?? "")) } });
+  const type = action === "reset" ? "RESET_PASSWORD" : "VERIFY_EMAIL";
+  const expired = () => reply("This link has expired or was already used. Request a new one.", 400);
+  if (!t || t.type !== type) return expired();
+  const pw = z.string().min(10).max(128).safeParse(body?.password);
+  if (action === "reset" && !pw.success) return reply("Use at least 10 characters.", 400);
+  const passwordHash = pw.success && action === "reset" ? await hash(pw.data) : undefined;
+
+  const done = await db.$transaction(async (tx) => {
+    // Conditional update makes the link single-use, even with parallel requests.
+    const used = await tx.authToken.updateMany({ where: { id: t.id, usedAt: null, expiresAt: { gt: new Date() } }, data: { usedAt: new Date() } });
+    if (!used.count) return false;
+    await tx.user.update({ where: { id: t.userId }, data: passwordHash ? { passwordHash, emailVerifiedAt: new Date() } : { emailVerifiedAt: new Date() } });
+    if (passwordHash) await tx.session.deleteMany({ where: { userId: t.userId } });
+    return true;
+  });
+  if (!done) return expired();
+  return reply(action === "reset" ? "Password changed. You can log in now." : "Email verified.");
+}
+
+
+===== src/app/api/payments/[action]/route.ts =====
+
+import { NextResponse } from "next/server";
+import { db } from "@/server/db";
+import { currentUser } from "@/server/auth";
+import { allowed } from "@/server/limit";
+import { confirmPayment, razorpay } from "@/server/payments";
+import { validSignature } from "@/server/signature";
+
+const fail = (error: string, status = 400) => NextResponse.json({ error }, { status });
+
+export async function POST(req: Request, ctx: { params: Promise<{ action: string }> }) {
+  const { action } = await ctx.params;
+  if (req.headers.get("origin") !== new URL(process.env.APP_URL ?? "http://localhost:3000").origin) return fail("Request blocked.", 403);
+  const user = await currentUser();
+  if (!user) return fail("Log in again.", 401);
+  if (!(await allowed(`pay:${user.id}`, 30))) return fail("Too many attempts. Try again shortly.", 429);
+  const body = await req.json().catch(() => ({}));
+  const order = await db.order.findFirst({ where: { number: String(body?.number ?? ""), userId: user.id, paymentMethod: "RAZORPAY" }, include: { payments: true } });
+  const payment = order?.payments[0];
+  if (!order || !payment) return fail("Order not found.", 404);
+
+  if (action === "start") {
+    if (order.status !== "PENDING_PAYMENT" || !order.reservedUntil || order.reservedUntil < new Date()) return fail("This order can no longer be paid.");
+    let id = payment.razorpayOrderId;
+    if (!id) {
+      const made = await razorpay<{ id: string }>("orders", { amount: payment.amountPaise, currency: "INR", receipt: order.number });
+      await db.payment.updateMany({ where: { id: payment.id, razorpayOrderId: null }, data: { razorpayOrderId: made.id } });
+      id = (await db.payment.findUniqueOrThrow({ where: { id: payment.id } })).razorpayOrderId;
+    }
+    return NextResponse.json({ key: process.env.RAZORPAY_KEY_ID, order_id: id, amount: payment.amountPaise, email: user.email, contact: user.phone });
+  }
+  if (action === "verify") {
+    const paid = String(body?.razorpay_payment_id ?? "");
+    const signed = validSignature(`${payment.razorpayOrderId}|${paid}`, String(body?.razorpay_signature ?? ""), process.env.RAZORPAY_KEY_SECRET ?? "");
+    if (!payment.razorpayOrderId || !signed) return fail("Payment couldn't be verified.");
+    await confirmPayment(paid);
+    return NextResponse.json({ ok: true });
+  }
+  return fail("Not found.", 404);
+}
+
+
+===== src/app/api/razorpay-webhook/route.ts =====
+
+import { db } from "@/server/db";
+import { confirmPayment } from "@/server/payments";
+import { validSignature } from "@/server/signature";
+
+export async function POST(req: Request) {
+  const raw = await req.text();
+  if (!validSignature(raw, req.headers.get("x-razorpay-signature") ?? "", process.env.RAZORPAY_WEBHOOK_SECRET ?? "")) return new Response("Bad signature", { status: 401 });
+  const body = JSON.parse(raw);
+  const id = req.headers.get("x-razorpay-event-id");
+  if (id && (await db.webhookEvent.findUnique({ where: { id } }))) return new Response("ok");
+  if (body.event === "payment.captured" || body.event === "order.paid") await confirmPayment(body.payload.payment.entity.id);
+  // Recorded only after success, so a failed delivery is retried.
+  if (id) await db.webhookEvent.upsert({ where: { id }, create: { id, type: body.event }, update: {} });
+  return new Response("ok");
+}
+
+
+===== src/app/cart/page.tsx =====
+
+import Link from "next/link";
+import { requireUser } from "@/server/auth";
+import { getCart } from "@/server/cart";
+import { saveChoice, setQuantity } from "@/server/cart-actions";
+import { rupees } from "@/server/catalog";
+
+export default async function CartPage() {
+  const user = await requireUser();
+  const { items, sum, code, pin, zone, couponError } = await getCart(user.id);
+  if (!items.length) return (<><h1 className="text-3xl">Your cart</h1><p className="mt-4">Your cart is empty. <Link className="underline" href="/shop">Browse the shop</Link></p></>);
+  const row = (label: string, value: string) => <div className="flex justify-between"><dt>{label}</dt><dd>{value}</dd></div>;
+  return (
+    <div className="mx-auto max-w-xl space-y-8">
+      <h1 className="text-3xl">Your cart</h1>
+      <ul className="space-y-6">
+        {items.map(({ variant: v, variantId, quantity, available }) => (
+          <li key={variantId} className="border-b border-gold pb-4">
+            <Link href={`/product/${v.product.slug}?v=${encodeURIComponent(v.sku)}`} className="text-lg">{v.product.name}</Link>
+            <p>{[v.colour, v.size].filter(Boolean).join(", ")} {rupees(v.pricePaise)}</p>
+            {!available && <p className="text-red-800">Not available in this quantity. Not included in the total.</p>}
+            <form key={quantity} action={setQuantity.bind(null, variantId)} className="flex items-center gap-4">
+              <input className="field !w-20" name="quantity" type="number" min="1" max="10" defaultValue={quantity} aria-label="Quantity" />
+              <button className="underline">Update</button>
+            </form>
+            <form action={setQuantity.bind(null, variantId)}><input type="hidden" name="quantity" value="0" /><button className="underline">Remove</button></form>
+          </li>
+        ))}
+      </ul>
+      {([["lx_coupon", "Coupon code", code], ["lx_pin", "Delivery PIN code", pin]] as const).map(([name, label, value]) => (
+        <form key={name} action={saveChoice.bind(null, name)} className="flex items-end gap-4">
+          <label className="flex-1">{label}<input className="field" name="value" defaultValue={value} /></label>
+          <button className="underline">Apply</button>
+        </form>
+      ))}
+      {couponError && <p role="alert" className="text-red-800">{couponError}</p>}
+      {pin && !zone && <p role="alert" className="text-red-800">We don’t deliver to that PIN code yet.</p>}
+      <dl className="space-y-2">
+        {row("Subtotal", rupees(sum.subtotal))}
+        {sum.discount > 0 && row("Coupon discount", `−${rupees(sum.discount)}`)}
+        {row("Delivery", sum.shipping === null ? "Enter PIN code" : rupees(sum.shipping))}
+        {row(sum.shipping === null ? "Total before delivery" : "Total", rupees(sum.total))}
+        {sum.tax > 0 && row("Includes GST", rupees(sum.tax))}
+        {sum.saved > 0 && row("You save on MRP", rupees(sum.saved))}
+      </dl>
+      <Link className="btn block text-center" href="/checkout">Checkout</Link>
+    </div>
+  );
+}
+
+
+===== src/app/categories/page.tsx =====
+
+import Link from "next/link";
+import { db } from "@/server/db";
+export const dynamic = "force-dynamic";
+
+export default async function Categories() {
+  const list = await db.category.findMany({ orderBy: { name: "asc" } });
+  return (<>
+    <h1 className="text-3xl">Categories</h1>
+    <ul className="mt-6 space-y-4 text-xl">{list.map((c) => <li key={c.id}><Link href={`/category/${c.slug}`}>{c.name}</Link></li>)}</ul>
+  </>);
+}
+
+
+===== src/app/category/[slug]/page.tsx =====
+
+import Shop from "@/app/shop/page";
+import type { Query } from "@/server/catalog";
+
+export default async function CategoryPage({ params, searchParams }: { params: Promise<{ slug: string }>; searchParams: Promise<Query> }) {
+  const { slug } = await params;
+  return <Shop searchParams={Promise.resolve({ ...(await searchParams), category: slug })} />;
+}
+
+
+===== src/app/checkout/page.tsx =====
+
+import Link from "next/link";
+import { redirect } from "next/navigation";
+import { requireUser } from "@/server/auth";
+import { db } from "@/server/db";
+import { getCart } from "@/server/cart";
+import { rupees } from "@/server/catalog";
+import { addAddress, placeOrder } from "@/server/checkout-actions";
+
+const fields = [["fullName", "Full name"], ["phone", "Mobile number"], ["line1", "House and street"], ["line2", "Area (optional)"], ["landmark", "Landmark (optional)"], ["city", "City"], ["state", "State"], ["pincode", "PIN code"]];
+
+export default async function Checkout({ searchParams }: { searchParams: Promise<{ a?: string; error?: string }> }) {
+  const user = await requireUser();
+  const { a, error } = await searchParams;
+  const addresses = await db.address.findMany({ where: { userId: user.id }, orderBy: { id: "desc" } });
+  const chosen = addresses.find((x) => x.id === a) ?? addresses[0];
+  const { items, sum, zone, couponError } = await getCart(user.id, chosen?.pincode ?? "");
+  if (!items.length || items.some((i) => !i.available)) redirect("/cart");
+  const ready = chosen && zone && sum.shipping !== null;
+  const total = sum.total + (zone?.codFeePaise ?? 0);
+  const row = (label: string, value: string) => <div className="flex justify-between"><dt>{label}</dt><dd>{value}</dd></div>;
+  return (
+    <div className="mx-auto max-w-xl space-y-8">
+      <h1 className="text-3xl">Checkout</h1>
+      <p>{user.name}, {user.email}</p>
+      {error && <p role="alert" className="text-red-800">{error.slice(0, 160)}</p>}
+      <section>
+        <h2 className="text-2xl">Deliver to</h2>
+        {addresses.map((x) => <Link key={x.id} href={`/checkout?a=${x.id}`} aria-current={x.id === chosen?.id} className={`mt-2 block border p-3 ${x.id === chosen?.id ? "border-ink border-2" : "border-gold"}`}>{x.fullName}, {x.line1}, {x.city} {x.pincode}</Link>)}
+        <details className="mt-4" open={!chosen}>
+          <summary>Add an address</summary>
+          <form action={addAddress} className="space-y-3">
+            {fields.map(([name, label]) => <label key={name} className="block">{label}<input className="field" name={name} required={!label.includes("optional")} /></label>)}
+            <button className="btn">Save address</button>
+          </form>
+        </details>
+      </section>
+      <section>
+        <h2 className="text-2xl">Order summary</h2>
+        <ul className="my-3">{items.map((i) => <li key={i.variantId}>{i.quantity} × {i.variant.product.name}</li>)}</ul>
+        {couponError && <p className="text-red-800">{couponError}</p>}
+        <dl>
+          {row("Subtotal", rupees(sum.subtotal))}
+          {sum.discount > 0 && row("Coupon discount", `−${rupees(sum.discount)}`)}
+          {ready && row(`Standard delivery, about ${zone.etaDays} days`, rupees(sum.shipping!))}
+          {ready && row("Total", rupees(total))}
+          {sum.tax > 0 && row("Includes GST", rupees(sum.tax))}
+        </dl>
+        <Link className="underline" href="/cart">Change cart or coupon</Link>
+      </section>
+      {ready ? (
+        <form action={placeOrder} className="space-y-4">
+          <input type="hidden" name="key" value={crypto.randomUUID()} />
+          <input type="hidden" name="address" value={chosen.id} />
+          <input type="hidden" name="totalOnline" value={sum.total} />
+          <input type="hidden" name="totalCod" value={total} />
+          <label className="block">Billing address
+            <select name="billing" className="field">
+              <option value="">Same as delivery address</option>
+              {addresses.map((x) => <option key={x.id} value={x.id}>{x.line1}, {x.pincode}</option>)}
+            </select>
+          </label>
+          <button className="btn" name="method" value="RAZORPAY">Pay {rupees(sum.total)} by UPI, card or net banking</button>
+          {zone.codAllowed && <button className="btn" name="method" value="COD">Cash on Delivery, {rupees(total)}</button>}
+        </form>
+      ) : chosen && <p role="alert">We don’t deliver to this PIN code yet.</p>}
+    </div>
+  );
+}
+
+
+===== src/app/contact/page.tsx =====
+
+import { headers } from "next/headers";
+import { redirect } from "next/navigation";
+import { z } from "zod";
+import { db } from "@/server/db";
+import { allowed } from "@/server/limit";
+import { getSite } from "@/server/site";
+
+export const metadata = { title: "Contact us | LUXORA" };
+const schema = z.object({ name: z.string().trim().min(2).max(80), email: z.string().trim().email().max(254), message: z.string().trim().min(10).max(2000) });
+
+async function send(form: FormData) {
+  "use server";
+  const ip = (await headers()).get("x-forwarded-for")?.split(",")[0] ?? "local";
+  const p = schema.safeParse(Object.fromEntries(form));
+  if (!p.success || !(await allowed(`contact:${ip}`, 5))) redirect("/contact?state=error");
+  await db.contactMessage.create({ data: p.data });
+  redirect("/contact?state=sent");
+}
+
+export default async function Contact({ searchParams }: { searchParams: Promise<{ state?: string }> }) {
+  const { state } = await searchParams;
+  const site = await getSite();
+  return (
+    <div className="mx-auto max-w-md space-y-4">
+      <h1 className="text-3xl">Contact us</h1>
+      {[site.email, site.phone, site.address].filter(Boolean).map((x) => <p key={x}>{x}</p>)}
+      {state === "sent" && <p role="status">Message sent.</p>}
+      {state === "error" && <p role="alert">Not sent. Write at least 10 characters, or try again in 10 minutes.</p>}
+      <form action={send} className="space-y-4">
+        <label className="block">Name<input className="field" name="name" required /></label>
+        <label className="block">Email<input className="field" name="email" type="email" required /></label>
+        <label className="block">Message<textarea className="field" name="message" minLength={10} rows={4} required /></label>
+        <button className="btn">Send message</button>
+      </form>
+    </div>
+  );
+}
+
+
+===== src/app/error.tsx =====
+
+"use client";
+export default function Error({ reset }: { reset: () => void }) {
+  return (<div className="text-center"><h1 className="text-3xl">Something went wrong</h1><button className="underline" onClick={reset}>Try again</button></div>);
+}
+
+
+===== src/app/forgot-password/page.tsx =====
+
+import EmailForm from "@/components/EmailForm";
+export default function Page() {
+  return <EmailForm action="forgot" />;
+}
+
+
+===== src/app/globals.css =====
+
+@import "tailwindcss";
+@theme {
+  --color-ink: #000000;
+  --color-ivory: #f8f5ec;
+  --color-gold: #c9ad78;
+  --color-smoke: #5c574e;
+}
+body { background: var(--color-ivory); color: var(--color-ink); font-family: var(--font-body), sans-serif; }
+h1, h2, .brand { font-family: var(--font-display), serif; }
+.field { display: block; width: 100%; border-bottom: 1px solid var(--color-smoke); background: transparent; padding: .75rem 0; }
+.btn { width: 100%; background: var(--color-ink); color: var(--color-ivory); padding: .9rem 1.5rem; }
+.btn:disabled { opacity: .5; }
+:focus-visible { outline: 2px solid var(--color-gold); outline-offset: 2px; }
+
+
+===== src/app/info/[slug]/page.tsx =====
+
+import { notFound } from "next/navigation";
+import { pages } from "@/server/pages";
+
+type Props = { params: Promise<{ slug: string }> };
+export async function generateMetadata({ params }: Props) {
+  return { title: `${pages[(await params).slug]?.title ?? "Page not found"} | LUXORA` };
+}
+export default async function Info({ params }: Props) {
+  const { slug } = await params;
+  if (!Object.hasOwn(pages, slug)) notFound();
+  return (<article className="mx-auto max-w-prose space-y-4"><h1 className="text-3xl">{pages[slug].title}</h1>{pages[slug].body.map((t) => <p key={t}>{t}</p>)}</article>);
+}
+
+
+===== src/app/layout.tsx =====
+
+import "./globals.css";
+import { currentUser } from "@/server/auth";
+import { db } from "@/server/db";
+import { getSite } from "@/server/site";
+import Link from "next/link";
+import { Bodoni_Moda, Jost } from "next/font/google";
+
+const display = Bodoni_Moda({ subsets: ["latin"], variable: "--font-display" });
+const body = Jost({ subsets: ["latin"], variable: "--font-body" });
+export const metadata = { title: "LUXORA", description: "Experience Premium Shopping." };
+
+export default async function RootLayout({ children }: { children: React.ReactNode }) {
+  const user = await currentUser();
+  const count = user ? (await db.cartItem.aggregate({ where: { cart: { userId: user.id } }, _sum: { quantity: true } }))._sum.quantity ?? 0 : 0;
+  const site = await getSite();
+  return (
+    <html lang="en-IN" className={`${display.variable} ${body.variable}`}>
+      <body>
+        {site.announcement && <p className="bg-gold px-4 py-2 text-center">{site.announcement}</p>}
+        <header className="flex items-center justify-between bg-ink px-6 py-4 text-ivory">
+          <Link href="/" className="brand text-2xl text-gold">{site.logo ? <img src={site.logo} alt="LUXORA" className="h-8" /> : "LUXORA"}</Link>
+          <nav className="flex gap-4"><Link href="/shop">Shop</Link><Link href="/wishlist">Wishlist</Link><Link href="/cart">Cart ({count})</Link><Link href="/account">Account</Link></nav>
+        </header>
+        <form action="/shop" className="px-6"><input className="field" name="q" type="search" placeholder="Search products" aria-label="Search products" /></form>
+        <main className="mx-auto max-w-6xl px-6 py-12">{children}</main>
+        <footer className="bg-ink px-6 py-10 text-ivory"><p className="brand text-xl text-gold">LUXORA</p>{[site.email, site.phone, site.address].filter(Boolean).map((x) => <p key={x}>{x}</p>)}<nav className="mt-6 flex flex-wrap gap-4">{[["/about","About"],["/contact","Contact"],["/categories","Categories"],["/info/faq","FAQ"],["/info/privacy-policy","Privacy"],["/info/terms","Terms"],["/info/shipping-policy","Shipping"],["/info/returns-policy","Returns"]].map(([href, text]) => <Link key={href} href={href}>{text}</Link>)}</nav></footer>
+      </body>
+    </html>
+  );
+}
+
+
+===== src/app/login/page.tsx =====
+
+import AuthForm from "@/components/AuthForm";
+export default function Page() {
+  return <AuthForm mode="login" />;
+}
+
+
+===== src/app/not-found.tsx =====
+
+import Link from "next/link";
+export default function NotFound() {
+  return (<div className="text-center"><h1 className="text-3xl">Page not found</h1><Link className="underline" href="/shop">Browse the shop</Link></div>);
+}
+
+
+===== src/app/orders/[number]/page.tsx =====
+
+import PayButton from "@/components/PayButton";
+import { notFound } from "next/navigation";
+import { requireUser } from "@/server/auth";
+import { db } from "@/server/db";
+import { rupees } from "@/server/catalog";
+
+export default async function OrderPage({ params }: { params: Promise<{ number: string }> }) {
+  const user = await requireUser();
+  const order = await db.order.findFirst({ where: { number: (await params).number, userId: user.id }, include: { items: true, history: { orderBy: { createdAt: "asc" } } } });
+  if (!order) notFound();
+  return (<>
+    <h1 className="text-3xl">Order {order.number}</h1>
+    <ul className="my-6">{order.items.map((i) => <li key={i.id}>{i.quantity} × {i.name}, {rupees(i.unitPricePaise * i.quantity)}</li>)}</ul>
+    <p>Total {rupees(order.totalPaise)}, {order.paymentMethod === "COD" ? "Cash on Delivery" : "online payment"}</p>
+    {order.status === "PENDING_PAYMENT" && order.reservedUntil && order.reservedUntil > new Date() && <PayButton number={order.number} />}
+    <h2 className="mt-8 text-2xl">Tracking</h2>
+    <ol>{order.history.map((h) => <li key={h.id}>{h.status.replaceAll("_", " ").toLowerCase()}, {h.createdAt.toLocaleDateString("en-IN", { timeZone: "Asia/Kolkata" })}</li>)}</ol>
+    {order.trackingNumber && <p>{order.courier} {order.trackingNumber}</p>}
+  </>);
+}
+
+
+===== src/app/orders/page.tsx =====
+
+import Link from "next/link";
+import { requireUser } from "@/server/auth";
+import { db } from "@/server/db";
+import { rupees } from "@/server/catalog";
+
+export default async function Orders() {
+  const user = await requireUser();
+  const orders = await db.order.findMany({ where: { userId: user.id }, orderBy: { createdAt: "desc" }, take: 50 });
+  return (<>
+    <h1 className="text-3xl">My orders</h1>
+    {orders.length ? <ul className="mt-6 space-y-4">{orders.map((o) => <li key={o.id}><Link className="underline" href={`/orders/${o.number}`}>{o.number}</Link> {rupees(o.totalPaise)}, {o.status.replaceAll("_", " ").toLowerCase()}</li>)}</ul> : <p className="mt-4">No orders yet. <Link className="underline" href="/shop">Browse the shop</Link></p>}
+  </>);
+}
+
+
+===== src/app/page.tsx =====
+
+import Link from "next/link";
+import ProductGrid from "@/components/ProductGrid";
+import { db } from "@/server/db";
+import { card } from "@/server/catalog";
+import { getSite } from "@/server/site";
+
+export const dynamic = "force-dynamic";
+
+export default async function Home({ searchParams }: { searchParams: Promise<{ joined?: string }> }) {
+  const { joined } = await searchParams;
+  const top = await db.orderItem.groupBy({ by: ["variantId"], where: { order: { status: { notIn: ["CANCELLED", "REFUNDED", "PENDING_PAYMENT"] } } }, _sum: { quantity: true }, orderBy: { _sum: { quantity: "desc" } }, take: 8 });
+  const [site, categories, featured, best, latest, reviews] = await Promise.all([
+    getSite(),
+    db.category.findMany({ take: 6 }),
+    db.product.findMany({ where: { isActive: true, isFeatured: true }, include: card, take: 4 }),
+    db.product.findMany({ where: { isActive: true, variants: { some: { id: { in: top.map((t) => t.variantId) } } } }, include: card, take: 4 }),
+    db.product.findMany({ where: { isActive: true }, include: card, orderBy: { createdAt: "desc" }, take: 4 }),
+    db.review.findMany({ where: { approved: true, rating: { gte: 4 } }, include: { user: true }, take: 3 }),
+  ]);
+  async function subscribe(form: FormData) {
+    "use server";
+    const { z } = await import("zod");
+    const email = z.string().trim().toLowerCase().email().max(254).safeParse(form.get("email"));
+    if (!email.success) return;
+    const ip = (await (await import("next/headers")).headers()).get("x-forwarded-for")?.split(",")[0] ?? "local";
+    if (!(await (await import("@/server/limit")).allowed(`news:${ip}`, 5))) return;
+    await db.newsletterSubscriber.upsert({ where: { email: email.data }, create: { email: email.data }, update: {} });
+    (await import("next/navigation")).redirect("/?joined=1");
+  }
+  return (
+    <div className="space-y-16">
+      <section className="bg-ink bg-cover bg-center px-6 py-24 text-ivory" style={site.heroImage ? { backgroundImage: `linear-gradient(#0008,#0008),url(${JSON.stringify(site.heroImage)})` } : undefined}>
+        <h1 className="max-w-xl text-4xl md:text-6xl">{site.heading || "Experience Premium Shopping."}</h1>
+        {site.subheading && <p className="mt-4 max-w-md">{site.subheading}</p>}
+        <Link href="/shop" className="mt-8 inline-block bg-gold px-8 py-3 text-ink">Shop the collection</Link>
+      </section>
+      <nav aria-label="Collections" className="flex flex-wrap gap-4">{categories.map((c) => <Link key={c.id} href={`/category/${c.slug}`} className="border border-gold px-6 py-4 text-xl">{c.name}</Link>)}</nav>
+      {([["Featured", featured], ["Best sellers", best], ["New arrivals", latest]] as const).map(([title, list]) => list.length > 0 && <section key={title}><h2 className="text-3xl">{title}</h2><ProductGrid products={list} /></section>)}
+      {site.banner && <Link href={site.bannerLink || "/shop"} className="block bg-gold p-10 text-center text-2xl">{site.banner}</Link>}
+      {site.story && <section><h2 className="text-3xl">Our story</h2><p className="mt-4 max-w-prose">{site.story}</p></section>}
+      {reviews.length > 0 && <section><h2 className="text-3xl">From our customers</h2>{reviews.map((r) => <p key={r.id} className="mt-4">{r.body} ({r.user.name})</p>)}</section>}
+      <form action={subscribe} className="max-w-md">
+        <label>Get news by email<input className="field" name="email" type="email" required /></label>
+        <button className="btn mt-3">Subscribe</button>
+        {joined && <p role="status">You’re subscribed.</p>}
+      </form>
+    </div>
+  );
+}
+
+
+===== src/app/product/[slug]/page.tsx =====
+
+import Link from "next/link";
+import { notFound } from "next/navigation";
+import { cache } from "react";
+import ProductGrid from "@/components/ProductGrid";
+import { db } from "@/server/db";
+import { currentUser } from "@/server/auth";
+import { card, rupees } from "@/server/catalog";
+import { addToCart } from "@/server/cart-actions";
+import { toggleWishlist } from "@/server/wishlist";
+
+type Props = { params: Promise<{ slug: string }>; searchParams: Promise<{ v?: string }> };
+const load = cache((slug: string) => db.product.findFirst({
+  where: { slug, isActive: true },
+  include: {
+    images: { orderBy: { position: "asc" } },
+    variants: { where: { isActive: true }, orderBy: { pricePaise: "asc" } },
+    reviews: { where: { approved: true }, include: { user: { select: { name: true } } } },
+  },
+}));
+
+export async function generateMetadata({ params }: Props) {
+  const p = await load((await params).slug);
+  return p ? { title: `${p.name} | LUXORA`, description: p.description.slice(0, 155), openGraph: { images: p.images.map((i) => i.url) } } : {};
+}
+
+export default async function ProductPage({ params, searchParams }: Props) {
+  const p = await load((await params).slug);
+  if (!p) notFound();
+  const { v } = await searchParams;
+  const variant = p.variants.find((x) => x.sku === v) ?? p.variants.find((x) => x.stock > 0) ?? p.variants[0];
+  if (!variant) notFound();
+  const user = await currentUser();
+  const saved = user && (await db.wishlistItem.findUnique({ where: { userId_productId: { userId: user.id, productId: p.id } } }));
+  const related = await db.product.findMany({ where: { categoryId: p.categoryId, isActive: true, id: { not: p.id } }, include: card, take: 4 });
+  const rating = p.reviews.reduce((sum, r) => sum + r.rating, 0) / p.reviews.length;
+  const data = {
+    "@context": "https://schema.org", "@type": "Product", name: p.name, description: p.description, sku: variant.sku, image: p.images.map((i) => i.url),
+    offers: { "@type": "Offer", priceCurrency: "INR", price: (variant.pricePaise / 100).toFixed(2), availability: `https://schema.org/${variant.stock > 0 ? "InStock" : "OutOfStock"}` },
+    ...(p.reviews.length && { aggregateRating: { "@type": "AggregateRating", ratingValue: rating.toFixed(1), reviewCount: p.reviews.length } }),
+  };
+  return (
+    <>
+      <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(data).replace(/</g, "\\u003c") }} />
+      <div className="grid gap-8 md:grid-cols-2">
+        <div className="flex snap-x gap-2 overflow-x-auto bg-gold/20">
+          {p.images.length ? p.images.map((i) => <img key={i.id} src={i.url} alt={i.alt} className="aspect-[3/4] w-full shrink-0 snap-start object-cover" />) : <div className="aspect-[3/4] w-full" />}
+        </div>
+        <div className="space-y-4">
+          <h1 className="text-4xl">{p.name}</h1>
+          <p className="text-2xl">{rupees(variant.pricePaise)} {variant.mrpPaise > variant.pricePaise && <s className="text-base text-smoke">{rupees(variant.mrpPaise)}</s>}</p>
+          <ul className="flex flex-wrap gap-2">
+            {p.variants.map((x) => (
+              <li key={x.id}><Link href={`?v=${encodeURIComponent(x.sku)}`} scroll={false} aria-current={x.id === variant.id} className={`block border px-4 py-2 ${x.id === variant.id ? "bg-ink text-ivory" : ""}`}>{[x.colour, x.size].filter(Boolean).join(", ") || x.sku}</Link></li>
+            ))}
+          </ul>
+          <p>{variant.stock > 0 ? "In stock" : "Out of stock"}. SKU {variant.sku}</p>
+          <p>{p.description}</p>
+          {variant.stock > 0 && (
+            <form key={variant.id} action={addToCart.bind(null, variant.id)} className="flex items-end gap-4">
+              <label>Quantity<input className="field !w-20" name="quantity" type="number" min="1" max={Math.min(variant.stock, 10)} defaultValue="1" /></label>
+              <button className="btn">Add to cart</button>
+            </form>
+          )}
+          <form action={toggleWishlist.bind(null, p.id)}><button className="btn">{saved ? "Remove from wishlist" : "Save to wishlist"}</button></form>
+        </div>
+      </div>
+      <section className="my-12">
+        <h2 className="text-2xl">Reviews</h2>
+        {p.reviews.length ? p.reviews.map((r) => <p key={r.id} className="mt-4">{r.rating} out of 5, {r.user.name}: {r.body}</p>) : <p>No reviews yet.</p>}
+      </section>
+      {related.length > 0 && <section><h2 className="text-2xl">You may also like</h2><ProductGrid products={related} /></section>}
+    </>
+  );
+}
+
+
+===== src/app/register/page.tsx =====
+
+import AuthForm from "@/components/AuthForm";
+export default function Page() {
+  return <AuthForm mode="register" />;
+}
+
+
+===== src/app/reset-password/page.tsx =====
+
+import EmailForm from "@/components/EmailForm";
+export default function Page() {
+  return <EmailForm action="reset" />;
+}
+
+
+===== src/app/robots.ts =====
+
+export default function robots() {
+  return { rules: { userAgent: "*", allow: "/", disallow: ["/admin", "/account", "/cart", "/checkout", "/orders", "/api"] }, sitemap: `${process.env.APP_URL}/sitemap.xml` };
+}
+
+
+===== src/app/shop/page.tsx =====
+
+import Link from "next/link";
+import ProductGrid from "@/components/ProductGrid";
+import { db } from "@/server/db";
+import { search, type Query } from "@/server/catalog";
+
+export const metadata = { title: "Shop all products | LUXORA" };
+
+export default async function Shop({ searchParams }: { searchParams: Promise<Query> }) {
+  const query = await searchParams;
+  const [{ products, page, pages }, categories] = await Promise.all([search(query), db.category.findMany({ orderBy: { name: "asc" } })]);
+  const href = (n: number) => `/shop?${new URLSearchParams({ ...query, page: String(n) })}`;
+  return (
+    <>
+      <h1 className="text-3xl">Shop</h1>
+      <form action="/shop" className="mt-4 grid grid-cols-2 gap-4 md:grid-cols-5">
+        <input className="field col-span-2 md:col-span-1" name="q" defaultValue={query.q} placeholder="Search" aria-label="Search" />
+        <select className="field" name="category" defaultValue={query.category} aria-label="Category">
+          <option value="">All categories</option>
+          {categories.map((c) => <option key={c.id} value={c.slug}>{c.name}</option>)}
+        </select>
+        <select className="field" name="sort" defaultValue={query.sort} aria-label="Sort">
+          <option value="">Newest</option><option value="low">Price: low to high</option><option value="high">Price: high to low</option>
+        </select>
+        <input className="field" name="min" type="number" min="0" defaultValue={query.min} placeholder="Min ₹" aria-label="Minimum price" />
+        <input className="field" name="max" type="number" min="0" defaultValue={query.max} placeholder="Max ₹" aria-label="Maximum price" />
+        <button className="btn col-span-2 md:col-span-5">Apply filters</button>
+      </form>
+      {products.length ? <ProductGrid products={products} /> : <p className="my-8">No products match. <Link className="underline" href="/shop">Clear filters</Link></p>}
+      <nav className="flex justify-between" aria-label="Pages">
+        {page > 1 ? <Link href={href(page - 1)}>Previous</Link> : <span />}
+        {page < pages && <Link href={href(page + 1)}>Next</Link>}
+      </nav>
+    </>
+  );
+}
+
+
+===== src/app/sitemap.ts =====
+
+import { db } from "@/server/db";
+import { pages } from "@/server/pages";
+export const dynamic = "force-dynamic";
+
+export default async function sitemap() {
+  const [products, categories] = await Promise.all([db.product.findMany({ where: { isActive: true }, select: { slug: true } }), db.category.findMany({ select: { slug: true } })]);
+  const paths = ["", "/shop", "/about", "/contact", ...Object.keys(pages).map((s) => `/info/${s}`), ...categories.map((c) => `/category/${c.slug}`), ...products.map((p) => `/product/${p.slug}`)];
+  return paths.map((p) => ({ url: `${process.env.APP_URL}${p}` }));
+}
+
+
+===== src/app/verify-email/page.tsx =====
+
+import EmailForm from "@/components/EmailForm";
+export default function Page() {
+  return <EmailForm action="verify" />;
+}
+
+
+===== src/app/wishlist/page.tsx =====
+
+import Link from "next/link";
+import ProductGrid from "@/components/ProductGrid";
+import { db } from "@/server/db";
+import { requireUser } from "@/server/auth";
+import { card } from "@/server/catalog";
+
+export default async function Wishlist() {
+  const user = await requireUser();
+  const items = await db.wishlistItem.findMany({ where: { userId: user.id, product: { isActive: true } }, include: { product: { include: card } } });
+  return (<>
+    <h1 className="text-3xl">Wishlist</h1>
+    {items.length ? <ProductGrid products={items.map((i) => i.product)} /> : <p className="mt-4">Nothing saved yet. <Link className="underline" href="/shop">Browse the shop</Link></p>}
+  </>);
+}
+
+
+===== src/components/AuthForm.tsx =====
+
+"use client";
+import Link from "next/link";
+import { useState } from "react";
+
+export default function AuthForm({ mode }: { mode: "login" | "register" }) {
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const isNew = mode === "register";
+
+  async function submit(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    setBusy(true);
+    setError("");
+    try {
+      const res = await fetch(`/api/auth/${mode}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(Object.fromEntries(new FormData(e.currentTarget))),
+      });
+      if (res.ok) return window.location.assign("/account");
+      setError((await res.json()).error);
+    } catch {
+      setError("Couldn't reach the server. Try again.");
+    }
+    setBusy(false);
+  }
+  const field = (name: string, label: string, type = "text") => (
+    <label className="block">{label}<input className="field" name={name} type={type} required /></label>
+  );
+  return (
+    <form onSubmit={submit} className="mx-auto max-w-md space-y-6">
+      <h1 className="text-3xl">{isNew ? "Create account" : "Log in"}</h1>
+      {isNew && field("name", "Full name")}
+      {isNew && field("phone", "Mobile number", "tel")}
+      {field("email", "Email", "email")}
+      {field("password", "Password", "password")}
+      {!isNew && <Link className="block underline" href="/forgot-password">Forgot password?</Link>}
+      {error && <p role="alert" className="text-red-800">{error}</p>}
+      <button className="btn" disabled={busy}>{isNew ? "Create account" : "Log in"}</button>
+      <Link className="block underline" href={isNew ? "/login" : "/register"}>{isNew ? "Log in instead" : "Create an account"}</Link>
+    </form>
+  );
+}
+
+
+===== src/components/EmailForm.tsx =====
+
+"use client";
+import Link from "next/link";
+import { useState } from "react";
+
+const copy = {
+  forgot: ["Forgot password", "Send reset link"],
+  reset: ["Set a new password", "Change password"],
+  verify: ["Verify your email", "Verify email"],
+  send: ["Email not verified", "Send verification link"],
+};
+
+export default function EmailForm({ action }: { action: keyof typeof copy }) {
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [title, button] = copy[action];
+
+  async function submit(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    const data = Object.fromEntries(new FormData(e.currentTarget));
+    setBusy(true);
+    try {
+      const res = await fetch(`/api/email/${action}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...data, token: window.location.hash.slice(1) }),
+      });
+      const out = await res.json();
+      setNote(out.error ?? out.message);
+    } catch {
+      setNote("Couldn't reach the server. Try again.");
+    }
+    setBusy(false);
+  }
+  return (
+    <form onSubmit={submit} className="mx-auto my-6 max-w-md space-y-6">
+      <h2 className="text-2xl">{title}</h2>
+      {action === "forgot" && <label className="block">Email<input className="field" name="email" type="email" required /></label>}
+      {action === "reset" && <label className="block">New password<input className="field" name="password" type="password" minLength={10} required /></label>}
+      <button className="btn" disabled={busy}>{button}</button>
+      {note && <p role="status">{note}</p>}
+      {action !== "send" && <Link className="block underline" href="/login">Go to login</Link>}
+    </form>
+  );
+}
+
+
+===== src/components/PayButton.tsx =====
+
+"use client";
+import { useState } from "react";
+
+export default function PayButton({ number }: { number: string }) {
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  async function post(action: string, data: object) {
+    const res = await fetch(`/api/payments/${action}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ number, ...data }) });
+    const out = await res.json();
+    if (!res.ok) throw new Error(out.error);
+    return out;
+  }
+  const stop = (message: string) => { setNote(message); setBusy(false); };
+
+  async function pay() {
+    setBusy(true);
+    setNote("");
+    try {
+      const w = window as any;
+      if (!w.Razorpay) await new Promise((resolve, reject) => {
+        const s = document.createElement("script");
+        s.src = "https://checkout.razorpay.com/v1/checkout.js";
+        s.onload = resolve;
+        s.onerror = () => reject(new Error("Couldn't load the payment window."));
+        document.body.append(s);
+      });
+      const { key, order_id, amount, email, contact } = await post("start", {});
+      new w.Razorpay({
+        key, order_id, amount, currency: "INR", name: "LUXORA", prefill: { email, contact },
+        modal: { ondismiss: () => stop("Payment not completed. You can try again.") },
+        handler: (r: object) => post("verify", r).then(() => window.location.reload()).catch(() => stop("We're still confirming your payment. Refresh shortly before paying again.")),
+      }).open();
+    } catch (e) {
+      stop(e instanceof Error ? e.message : "Payment couldn't start.");
+    }
+  }
+  return (<div className="my-6"><button className="btn" onClick={pay} disabled={busy}>Pay now</button>{note && <p role="alert" className="mt-2">{note}</p>}</div>);
+}
+
+
+===== src/components/ProductForm.tsx =====
+
+import type { Product, Category } from "@prisma/client";
+import { saveProduct } from "@/server/admin-actions";
+
+export default function ProductForm({ product }: { product?: Product & { category: Category } }) {
+  return (
+    <form action={saveProduct.bind(null, product?.id ?? null)} className="my-6 max-w-xl space-y-3">
+      <input className="field" name="name" placeholder="Name" aria-label="Name" defaultValue={product?.name} required />
+      <input className="field" name="category" placeholder="Category" aria-label="Category" defaultValue={product?.category.name} required />
+      <textarea className="field" name="description" placeholder="Description" aria-label="Description" defaultValue={product?.description} required />
+      <label className="block"><input type="checkbox" name="featured" defaultChecked={product?.isFeatured} /> Featured</label>
+      {product && <label className="block"><input type="checkbox" name="active" defaultChecked={product.isActive} /> Visible in shop (untick to remove)</label>}
+      <button className="btn">{product ? "Save product" : "Add product"}</button>
+    </form>
+  );
+}
+
+
+===== src/components/ProductGrid.tsx =====
+
+import Link from "next/link";
+import type { Prisma } from "@prisma/client";
+import { card, rupees } from "@/server/catalog";
+
+export default function ProductGrid({ products }: { products: Prisma.ProductGetPayload<{ include: typeof card }>[] }) {
+  return (
+    <ul className="my-8 grid grid-cols-2 gap-x-4 gap-y-8 md:grid-cols-4">
+      {products.map((p) => (
+        <li key={p.id}>
+          <Link href={`/product/${p.slug}`}>
+            <div className="aspect-[3/4] bg-gold/20">
+              {p.images[0] && <img src={p.images[0].url} alt={p.images[0].alt} loading="lazy" className="h-full w-full object-cover" />}
+            </div>
+            <h2 className="mt-3 text-lg">{p.name}</h2>
+            {p.variants[0] && <p>{rupees(p.variants[0].pricePaise)}</p>}
+          </Link>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+
+===== src/server/admin-actions.ts =====
+
+"use server";
+import { createHash, randomBytes } from "node:crypto";
+import { redirect } from "next/navigation";
+import { revalidatePath } from "next/cache";
+import type { OrderStatus } from "@prisma/client";
+import { db } from "./db";
+import { requireAdmin } from "./auth";
+import { razorpay } from "./payments";
+import { nextStatuses } from "./status";
+
+const str = (f: FormData, k: string) => String(f.get(k) ?? "").trim();
+const slugify = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+const bad = (path: string, error: string): never => redirect(`${path}?error=${encodeURIComponent(error)}`);
+
+export async function saveProduct(id: string | null, form: FormData) {
+  await requireAdmin();
+  const name = str(form, "name"), description = str(form, "description"), categoryName = str(form, "category");
+  if (!name || !description || !slugify(categoryName)) bad("/admin/products", "Fill in name, category and description.");
+  const category = await db.category.upsert({ where: { slug: slugify(categoryName) }, update: {}, create: { name: categoryName, slug: slugify(categoryName) } });
+  const data = { name, description, categoryId: category.id, isFeatured: form.has("featured") };
+  const p = id
+    ? await db.product.update({ where: { id }, data: { ...data, isActive: form.has("active") } })
+    : await db.product.create({ data: { ...data, isActive: false, slug: `${slugify(name)}-${randomBytes(2).toString("hex")}` } });
+  revalidatePath("/", "layout");
+  redirect(`/admin/products/${p.id}`);
+}
+
+export async function saveVariant(productId: string, id: string | null, form: FormData) {
+  await requireAdmin();
+  const path = `/admin/products/${productId}`;
+  const price = Math.round(Number(str(form, "price")) * 100), mrp = Math.round(Number(str(form, "mrp")) * 100), stock = Number(str(form, "stock"));
+  if (!str(form, "sku") || !(price > 0) || !(mrp >= price) || !Number.isInteger(stock) || stock < 0) bad(path, "Check SKU, prices (MRP at least the price) and stock.");
+  const data = { sku: str(form, "sku").toUpperCase(), size: str(form, "size") || null, colour: str(form, "colour") || null, pricePaise: price, mrpPaise: mrp, stock };
+  try {
+    if (id) await db.productVariant.update({ where: { id, productId }, data });
+    else await db.productVariant.create({ data: { ...data, productId } });
+  } catch {
+    bad(path, "Couldn't save. Is that SKU already used?");
+  }
+  revalidatePath("/", "layout");
+}
+
+export async function addImage(productId: string, form: FormData) {
+  await requireAdmin();
+  const path = `/admin/products/${productId}`;
+  const file = form.get("image");
+  if (!(file instanceof File) || !["image/jpeg", "image/png", "image/webp"].includes(file.type) || file.size > 3_000_000) bad(path, "Use a JPG, PNG or WebP under 3 MB.");
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const body = new FormData();
+  body.set("file", file as File);
+  body.set("folder", "luxora");
+  body.set("timestamp", timestamp);
+  body.set("api_key", process.env.CLOUDINARY_API_KEY ?? "");
+  body.set("signature", createHash("sha1").update(`folder=luxora&timestamp=${timestamp}${process.env.CLOUDINARY_API_SECRET}`).digest("hex"));
+  const res = await fetch(`https://api.cloudinary.com/v1_1/${process.env.CLOUDINARY_CLOUD_NAME}/image/upload`, { method: "POST", body });
+  if (!res.ok) bad(path, "Upload failed. Check the Cloudinary settings.");
+  const img = (await res.json()) as { secure_url: string; public_id: string };
+  const product = await db.product.findUniqueOrThrow({ where: { id: productId }, include: { images: true } });
+  await db.productImage.create({ data: { productId, url: img.secure_url, publicId: img.public_id, alt: product.name, position: product.images.length } });
+  revalidatePath("/", "layout");
+}
+
+export async function setStatus(orderId: string, form: FormData) {
+  const admin = await requireAdmin();
+  const order = await db.order.findUniqueOrThrow({ where: { id: orderId }, include: { items: true, payments: true } });
+  const status = str(form, "status") as OrderStatus;
+  if (!nextStatuses(order.status).includes(status)) bad("/admin/orders", "That status change isn't allowed.");
+  const payment = order.payments[0];
+
+  const refundId = await db.$transaction(async (tx) => {
+    const moved = await tx.order.updateMany({ where: { id: orderId, status: order.status }, data: {
+      status, courier: str(form, "courier") || order.courier, trackingNumber: str(form, "tracking") || order.trackingNumber,
+      ...(status === "CANCELLED" && { reservedUntil: null }),
+    } });
+    if (!moved.count) return null;
+    await tx.orderEvent.create({ data: { orderId, status, actorId: admin.id } });
+    if (status === "DELIVERED" && order.paymentMethod === "COD") await tx.payment.update({ where: { id: payment.id }, data: { status: "PAID" } });
+    if (status !== "CANCELLED" && status !== "REFUNDED") return null;
+    if (status === "CANCELLED") {
+    for (const i of order.items) await tx.productVariant.update({ where: { id: i.variantId }, data: { stock: { increment: i.quantity } } });
+    if (order.couponId) await tx.coupon.update({ where: { id: order.couponId }, data: { usedCount: { decrement: 1 } } });
+    }
+    if (order.paymentMethod !== "RAZORPAY" || payment.status !== "PAID") return null;
+    return (await tx.refund.create({ data: { paymentId: payment.id, amountPaise: payment.amountPaise } })).id;
+  });
+
+  if (refundId) {
+    try {
+      const r = await razorpay<{ id: string }>(`payments/${payment.razorpayPaymentId}/refund`, { amount: payment.amountPaise });
+      await db.refund.update({ where: { id: refundId }, data: { razorpayRefundId: r.id } });
+      await db.payment.update({ where: { id: payment.id }, data: { status: "REFUNDED" } });
+    } catch (e) {
+      console.error("Refund needs manual action", payment.razorpayPaymentId, e);
+      await db.refund.update({ where: { id: refundId }, data: { status: "FAILED" } });
+    }
+  }
+  revalidatePath("/admin/orders");
+}
+
+
+===== src/server/auth.ts =====
+
+import { createHash, randomBytes } from "node:crypto";
+import { cookies } from "next/headers";
+import { redirect } from "next/navigation";
+import { db } from "./db";
+
+const COOKIE = "lx_session";
+const AGE = 60 * 60 * 24 * 14;
+const sha = (v: string) => createHash("sha256").update(v).digest("hex");
+
+export async function createSession(userId: string) {
+  const token = randomBytes(32).toString("base64url");
+  await db.session.create({ data: { userId, tokenHash: sha(token), expiresAt: new Date(Date.now() + AGE * 1000) } });
+  (await cookies()).set(COOKIE, token, { httpOnly: true, sameSite: "lax", path: "/", maxAge: AGE, secure: process.env.NODE_ENV === "production" });
+}
+
+export async function destroySession() {
+  const jar = await cookies();
+  const token = jar.get(COOKIE)?.value;
+  if (token) await db.session.deleteMany({ where: { tokenHash: sha(token) } });
+  jar.delete(COOKIE);
+}
+
+export async function currentUser() {
+  const token = (await cookies()).get(COOKIE)?.value;
+  if (!token) return null;
+  const s = await db.session.findUnique({ where: { tokenHash: sha(token) }, include: { user: true } });
+  return s && s.expiresAt > new Date() && !s.user.disabledAt ? s.user : null;
+}
+
+export async function requireUser() {
+  return (await currentUser()) ?? redirect("/login");
+}
+
+export async function requireAdmin() {
+  const user = await requireUser();
+  if (user.role !== "ADMIN") redirect("/");
+  return user;
+}
+
+
+===== src/server/cart-actions.ts =====
+
+"use server";
+import { cookies } from "next/headers";
+import { redirect } from "next/navigation";
+import { revalidatePath } from "next/cache";
+import { db } from "./db";
+import { requireUser } from "./auth";
+import { allowed } from "./limit";
+
+const MAX = 10;
+
+async function write(variantId: string, quantity: number, add: boolean) {
+  const user = await requireUser();
+  const cart = await db.cart.upsert({ where: { userId: user.id }, create: { userId: user.id }, update: {} });
+  const key = { cartId: cart.id, variantId };
+  if (!Number.isInteger(quantity) || quantity < 1) await db.cartItem.deleteMany({ where: key });
+  else {
+    const v = await db.productVariant.findFirst({ where: { id: variantId, isActive: true, product: { isActive: true } } });
+    if (!v || v.stock < 1) return;
+    const old = add ? await db.cartItem.findUnique({ where: { cartId_variantId: key } }) : null;
+    const next = Math.min(quantity + (old?.quantity ?? 0), v.stock, MAX);
+    await db.cartItem.upsert({ where: { cartId_variantId: key }, create: { ...key, quantity: next }, update: { quantity: next } });
+  }
+  revalidatePath("/", "layout");
+}
+
+export async function addToCart(variantId: string, form: FormData) {
+  await write(variantId, Number(form.get("quantity")), true);
+  redirect("/cart");
+}
+
+export async function setQuantity(variantId: string, form: FormData) {
+  await write(variantId, Number(form.get("quantity")), false);
+}
+
+export async function saveChoice(name: "lx_coupon" | "lx_pin", form: FormData) {
+  const user = await requireUser();
+  if (name !== "lx_coupon" && name !== "lx_pin") return;
+  if (!(await allowed(`cart:${user.id}`, 30))) return;
+  const value = String(form.get("value") ?? "").trim().toUpperCase().slice(0, 30);
+  (await cookies()).set(name, value, { httpOnly: true, sameSite: "lax", secure: process.env.NODE_ENV === "production" });
+  revalidatePath("/cart");
+}
+
+
+===== src/server/cart.ts =====
+
+import { cookies } from "next/headers";
+import { db } from "./db";
+import { findZone, totals } from "./pricing";
+
+export async function getCart(userId: string, deliveryPin?: string) {
+  const jar = await cookies();
+  const code = jar.get("lx_coupon")?.value ?? "";
+  const pin = deliveryPin ?? jar.get("lx_pin")?.value ?? "";
+  const [cart, zones, coupon] = await Promise.all([
+    db.cart.findUnique({ where: { userId }, include: { items: { orderBy: { variantId: "asc" }, include: { variant: { include: { product: { include: { taxClass: true } } } } } } } }),
+    db.shippingZone.findMany(),
+    code ? db.coupon.findUnique({ where: { code } }) : null,
+  ]);
+  const items = (cart?.items ?? []).map((i) => ({ ...i, available: i.variant.isActive && i.variant.product.isActive && i.variant.stock >= i.quantity }));
+
+  let couponError = "";
+  const now = new Date();
+  if (code && (!coupon || !coupon.isActive || coupon.startsAt > now || coupon.endsAt < now)) couponError = "That code isn't valid.";
+  else if (coupon) {
+    const mine = await db.order.count({ where: { userId, couponId: coupon.id, status: { notIn: ["CANCELLED"] } } });
+    if (mine >= coupon.perUserLimit || (coupon.usageLimit !== null && coupon.usedCount >= coupon.usageLimit)) couponError = "That code has reached its usage limit.";
+  }
+  const zone = findZone(zones, pin);
+  const sum = totals(
+    items.filter((i) => i.available).map((i) => ({ price: i.variant.pricePaise, mrp: i.variant.mrpPaise, qty: i.quantity, taxBps: i.variant.product.taxClass?.rateBps ?? 0 })),
+    couponError ? null : coupon,
+    zone,
+  );
+  if (coupon && !couponError && items.length && !sum.applies) couponError = `Add more to use this code. Minimum order ₹${coupon.minOrderPaise / 100}.`;
+  return { items, sum, code, pin, zone, couponError, coupon };
+}
+
+
+===== src/server/catalog.ts =====
+
+import { Prisma } from "@prisma/client";
+import { db } from "./db";
+
+export const PER_PAGE = 12;
+export type Query = { q?: string; category?: string; min?: string; max?: string; sort?: string; page?: string };
+export const rupees = (paise: number) => new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR" }).format(paise / 100);
+export const card = { images: { orderBy: { position: "asc" }, take: 1 }, variants: { where: { isActive: true }, orderBy: { pricePaise: "asc" } } } satisfies Prisma.ProductInclude;
+
+const paise = (v?: string) => (v && Number(v) >= 0 && Number(v) <= 1e7 ? Math.round(Number(v) * 100) : null);
+
+export async function search(query: Query) {
+  const page = Math.min(Math.max(Math.trunc(Number(query.page)) || 1, 1), 1000);
+  const where = [Prisma.sql`p."isActive" AND v."isActive"`];
+  const q = query.q?.trim().slice(0, 80).replace(/[\\%_]/g, "\\$&");
+  if (q) where.push(Prisma.sql`(p.name ILIKE ${`%${q}%`} OR p.description ILIKE ${`%${q}%`})`);
+  if (query.category) where.push(Prisma.sql`c.slug = ${query.category}`);
+  const min = paise(query.min), max = paise(query.max);
+  if (min !== null) where.push(Prisma.sql`v."pricePaise" >= ${min}`);
+  if (max !== null) where.push(Prisma.sql`v."pricePaise" <= ${max}`);
+  const order = query.sort === "low" ? Prisma.sql`MIN(v."pricePaise") ASC` : query.sort === "high" ? Prisma.sql`MIN(v."pricePaise") DESC` : Prisma.sql`p."createdAt" DESC`;
+  const rows = await db.$queryRaw<{ id: string; total: number }[]>`
+    SELECT p.id, (COUNT(*) OVER())::int AS total
+    FROM "Product" p
+    JOIN "ProductVariant" v ON v."productId" = p.id
+    JOIN "Category" c ON c.id = p."categoryId"
+    WHERE ${Prisma.join(where, " AND ")}
+    GROUP BY p.id ORDER BY ${order}, p.id
+    LIMIT ${PER_PAGE} OFFSET ${(page - 1) * PER_PAGE}`;
+  const found = await db.product.findMany({ where: { id: { in: rows.map((r) => r.id) } }, include: card });
+  const products = rows.flatMap((r) => found.filter((p) => p.id === r.id));
+  return { products, page, pages: Math.ceil((rows[0]?.total ?? 0) / PER_PAGE) };
+}
+
+
+===== src/server/checkout-actions.ts =====
+
+"use server";
+import { randomBytes } from "node:crypto";
+import { redirect } from "next/navigation";
+import { revalidatePath } from "next/cache";
+import { z } from "zod";
+import { db } from "./db";
+import { requireUser } from "./auth";
+import { getCart } from "./cart";
+import { allowed } from "./limit";
+import { releaseExpired } from "./payments";
+
+const text = z.string().trim().min(2).max(120);
+const address = z.object({
+  fullName: text, line1: text, city: text, state: text,
+  line2: z.string().trim().max(120), landmark: z.string().trim().max(120),
+  phone: z.string().regex(/^[6-9]\d{9}$/),
+  pincode: z.string().regex(/^[1-9]\d{5}$/),
+});
+const back = (error: string, a = "") => `/checkout?${new URLSearchParams({ error, a })}`;
+
+export async function addAddress(form: FormData) {
+  const { id: userId } = await requireUser();
+  const p = address.safeParse(Object.fromEntries(form));
+  if (!p.success) redirect(back("Check the address, 10-digit mobile number and 6-digit PIN code."));
+  if ((await db.address.count({ where: { userId } })) >= 10) redirect(back("You can save up to 10 addresses."));
+  const saved = await db.address.create({ data: { ...p.data, userId } });
+  redirect(`/checkout?a=${saved.id}`);
+}
+
+export async function placeOrder(form: FormData) {
+  const user = await requireUser();
+  const get = (k: string) => String(form.get(k) ?? "");
+  const key = `${user.id}:${get("key")}`;
+  const aid = get("address");
+  const prior = await db.order.findUnique({ where: { idempotencyKey: key } });
+  if (prior) redirect(`/orders/${prior.number}`);
+  if (!(await allowed(`order:${user.id}`, 10))) redirect(back("Too many attempts. Try again in 10 minutes.", aid));
+
+  const cod = get("method") === "COD";
+  await releaseExpired();
+  const ship = await db.address.findFirst({ where: { id: aid, userId: user.id } });
+  const bill = get("billing") ? await db.address.findFirst({ where: { id: get("billing"), userId: user.id } }) : ship;
+  if (!ship || !bill) redirect(back("Choose an address."));
+  const { items, sum, zone, coupon, couponError } = await getCart(user.id, ship.pincode);
+  if (!items.length || items.some((i) => !i.available)) redirect("/cart");
+  if (!zone || sum.shipping === null || (cod && !zone.codAllowed)) redirect(back("That payment method isn't available for this PIN code.", aid));
+  const fee = cod ? zone.codFeePaise : 0;
+  const total = sum.total + fee;
+  if (!cod && total < 100) redirect(back("Online payments must be at least ₹1.", aid));
+  if (String(total) !== get(cod ? "totalCod" : "totalOnline")) redirect(back("Your total changed. Check it and place the order again.", aid));
+
+  const number = `LX-${new Date().toISOString().slice(2, 10).replaceAll("-", "")}-${randomBytes(4).toString("hex").toUpperCase()}`;
+  const snapshot = ({ fullName, phone, line1, line2, landmark, city, state, pincode }: typeof ship) => ({ fullName, phone, line1, line2, landmark, city, state, pincode });
+  let failed = false;
+  try {
+    await db.$transaction(async (tx) => {
+      for (const i of items) {
+        // Only succeeds while enough stock remains.
+        const taken = await tx.productVariant.updateMany({ where: { id: i.variantId, isActive: true, pricePaise: i.variant.pricePaise, stock: { gte: i.quantity } }, data: { stock: { decrement: i.quantity } } });
+        if (!taken.count) throw new Error("changed");
+      }
+      const used = coupon && !couponError && sum.applies ? coupon : null;
+      if (used) {
+        const mine = await tx.order.count({ where: { userId: user.id, couponId: used.id, status: { not: "CANCELLED" } } });
+        const got = await tx.coupon.updateMany({ where: { id: used.id, isActive: true, ...(used.usageLimit !== null && { usedCount: { lt: used.usageLimit } }) }, data: { usedCount: { increment: 1 } } });
+        if (mine >= used.perUserLimit || !got.count) throw new Error("coupon");
+      }
+      await tx.order.create({ data: {
+        number, idempotencyKey: key, userId: user.id, status: cod ? "PLACED" : "PENDING_PAYMENT", paymentMethod: cod ? "COD" : "RAZORPAY", reservedUntil: cod ? null : new Date(Date.now() + 30 * 60_000), couponId: used?.id,
+        subtotalPaise: sum.subtotal, discountPaise: sum.discount, shippingPaise: sum.shipping! + fee, taxPaise: sum.tax, totalPaise: total,
+        shippingAddress: snapshot(ship), billingAddress: snapshot(bill),
+        items: { create: items.map((i) => ({ variantId: i.variantId, quantity: i.quantity, sku: i.variant.sku, unitPricePaise: i.variant.pricePaise,
+          name: [i.variant.product.name, i.variant.colour, i.variant.size].filter(Boolean).join(", "), taxRateBps: i.variant.product.taxClass?.rateBps ?? 0 })) },
+        history: { create: { status: cod ? "PLACED" : "PENDING_PAYMENT" } },
+        payments: { create: { amountPaise: total } },
+      } });
+      await tx.cartItem.deleteMany({ where: { cart: { userId: user.id } } });
+    }, { isolationLevel: "Serializable" });
+  } catch (e) {
+    console.error("Order failed", e);
+    failed = true;
+  }
+  if (failed) {
+    const done = await db.order.findUnique({ where: { idempotencyKey: key } });
+    if (done) redirect(`/orders/${done.number}`);
+    redirect(back("We couldn't place the order. Check your cart and try again.", aid));
+  }
+  revalidatePath("/", "layout");
+  redirect(`/orders/${number}`);
+}
+
+
+===== src/server/db.ts =====
+
+import { PrismaClient } from "@prisma/client";
+const g = globalThis as unknown as { db?: PrismaClient };
+export const db = g.db ?? new PrismaClient();
+if (process.env.NODE_ENV !== "production") g.db = db;
+
+
+===== src/server/email.ts =====
+
+import { createHash, randomBytes } from "node:crypto";
+import type { TokenType } from "@prisma/client";
+import { db } from "./db";
+
+export const sha = (v: string) => createHash("sha256").update(v).digest("hex");
+export const emailOn = () => Boolean(process.env.EMAIL_API_KEY && process.env.EMAIL_FROM);
+
+export async function sendLink(user: { id: string; email: string }, type: TokenType) {
+  if (!emailOn()) return;
+  const reset = type === "RESET_PASSWORD";
+  const token = randomBytes(32).toString("base64url");
+  await db.authToken.deleteMany({ where: { userId: user.id, type } });
+  await db.authToken.create({ data: { userId: user.id, type, tokenHash: sha(token), expiresAt: new Date(Date.now() + (reset ? 30 : 1440) * 60_000) } });
+  // Token sits after "#", so it stays out of server logs.
+  const link = `${process.env.APP_URL}/${reset ? "reset-password" : "verify-email"}#${token}`;
+  const res = await fetch("https://api.resend.com/emails", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${process.env.EMAIL_API_KEY}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      from: process.env.EMAIL_FROM,
+      to: user.email,
+      subject: reset ? "Reset your LUXORA password" : "Verify your LUXORA email",
+      text: `${reset ? "Set a new password (valid for 30 minutes)" : "Confirm your email (valid for 24 hours)"}:\n${link}\n\nIf you didn't ask for this, ignore this email.`,
+    }),
+  });
+  if (!res.ok) console.error("Email send failed", res.status);
+}
+
+
+===== src/server/limit.ts =====
+
+const memory = new Map<string, { n: number; until: number }>();
+
+// Fixed window. Uses Upstash Redis REST; falls back to memory in development only.
+export async function allowed(key: string, max = 10, seconds = 600) {
+  const url = process.env.RATE_LIMIT_REDIS_URL;
+  if (!url) {
+    if (process.env.NODE_ENV === "production") throw new Error("Rate limit store not configured");
+    const now = Date.now();
+    let e = memory.get(key);
+    if (!e || e.until < now) memory.set(key, (e = { n: 0, until: now + seconds * 1000 }));
+    return ++e.n <= max;
+  }
+  const res = await fetch(`${url}/pipeline`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${process.env.RATE_LIMIT_REDIS_TOKEN}` },
+    body: JSON.stringify([["SET", key, 0, "EX", seconds, "NX"], ["INCR", key]]),
+  });
+  if (!res.ok) throw new Error("Rate limit store unavailable");
+  const out = (await res.json()) as { result: number }[];
+  return out[1].result <= max;
+}
+
+
+===== src/server/pages.ts =====
+
+// DRAFTS. Replace every [BRACKET] and have a qualified adviser check before launch.
+export const pages: Record<string, { title: string; body: string[] }> = {
+  faq: { title: "Frequently asked questions", body: ["How can I pay? Online through Razorpay, or by Cash on Delivery where available.", "Where is my order? Open My orders from your account.", "Do you deliver to me? Enter your PIN code in the cart.", "Do prices include GST? Yes."] },
+  "privacy-policy": { title: "Privacy policy", body: ["[BUSINESS NAME] collects your name, contact details, addresses and order history to run your account and fulfil orders.", "Payments are processed by Razorpay. We do not store card details.", "Service providers used for hosting, images, email and delivery process data for us.", "We keep records for [PERIOD]. To access, correct or delete your data, or to complain, contact [GRIEVANCE OFFICER, EMAIL].", "We use cookies needed for login, coupon and delivery PIN."] },
+  terms: { title: "Terms and conditions", body: ["This store is run by [LEGAL NAME], [ADDRESS], GSTIN [NUMBER].", "Orders are subject to stock and acceptance. Prices are in Indian rupees and include GST.", "Disputes are subject to the courts of [CITY]."] },
+  "shipping-policy": { title: "Shipping policy", body: ["Orders are dispatched within [NUMBER] working days.", "Charges and estimated delivery days depend on your PIN code and appear at checkout."] },
+  "returns-policy": { title: "Return and refund policy", body: ["Request a return within [NUMBER] days of delivery by contacting [EMAIL].", "Items must be unused, with original tags and packaging. Exceptions: [LIST].", "Approved refunds are made within [NUMBER] working days. Cash on Delivery refunds are sent by [METHOD]."] },
+};
+
+
+===== src/server/payments.ts =====
+
+import { db } from "./db";
+
+export async function razorpay<T>(path: string, body?: object): Promise<T> {
+  const auth = Buffer.from(`${process.env.RAZORPAY_KEY_ID}:${process.env.RAZORPAY_KEY_SECRET}`).toString("base64");
+  const res = await fetch(`https://api.razorpay.com/v1/${path}`, {
+    method: body ? "POST" : "GET",
+    headers: { Authorization: `Basic ${auth}`, "Content-Type": "application/json" },
+    body: body && JSON.stringify(body),
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(`Razorpay ${res.status} on ${path}`);
+  return res.json() as Promise<T>;
+}
+
+type Entity = { id: string; order_id: string; amount: number; currency: string; status: string };
+
+// Safe to call repeatedly: the browser callback and the webhook both use it.
+export async function confirmPayment(paymentId: string) {
+  let p = await razorpay<Entity>(`payments/${encodeURIComponent(paymentId)}`);
+  const row = await db.payment.findUnique({ where: { razorpayOrderId: p.order_id }, include: { order: { include: { items: true } } } });
+  if (!row || p.amount !== row.amountPaise || p.currency !== "INR") throw new Error("Payment does not match an order");
+  if (p.status === "authorized") p = await razorpay<Entity>(`payments/${p.id}/capture`, { amount: p.amount, currency: "INR" });
+  if (p.status !== "captured") return false;
+  const { order } = row;
+
+  const refundId = await db.$transaction(async (tx) => {
+    const first = await tx.payment.updateMany({ where: { id: row.id, status: { in: ["PENDING", "FAILED"] } }, data: { status: "PAID", razorpayPaymentId: p.id } });
+    if (!first.count) return null;
+    const confirm = { status: "PAYMENT_CONFIRMED" as const, reservedUntil: null };
+    let ok = (await tx.order.updateMany({ where: { id: order.id, status: "PENDING_PAYMENT" }, data: confirm })).count > 0;
+    const now = await tx.order.findUniqueOrThrow({ where: { id: order.id } });
+    if (!ok && now.status === "CANCELLED" && now.reservedUntil) {
+      // Paid after the reservation expired: take the stock again, all or nothing.
+      const stock = await tx.productVariant.findMany({ where: { id: { in: order.items.map((i) => i.variantId) } } });
+      if (order.items.every((i) => (stock.find((v) => v.id === i.variantId)?.stock ?? 0) >= i.quantity)) {
+        for (const i of order.items) await tx.productVariant.update({ where: { id: i.variantId }, data: { stock: { decrement: i.quantity } } });
+        if (order.couponId) await tx.coupon.update({ where: { id: order.couponId }, data: { usedCount: { increment: 1 } } });
+        await tx.order.update({ where: { id: order.id }, data: confirm });
+        ok = true;
+      }
+    }
+    if (ok) {
+      await tx.orderEvent.create({ data: { orderId: order.id, status: "PAYMENT_CONFIRMED" } });
+      return null;
+    }
+    return (await tx.refund.create({ data: { paymentId: row.id, amountPaise: p.amount } })).id;
+  }, { isolationLevel: "Serializable" });
+
+  if (refundId) {
+    try {
+      const r = await razorpay<{ id: string }>(`payments/${p.id}/refund`, { amount: p.amount });
+      await db.refund.update({ where: { id: refundId }, data: { razorpayRefundId: r.id } });
+    } catch (e) {
+      console.error("Refund needs manual action", p.id, e);
+      await db.refund.update({ where: { id: refundId }, data: { status: "FAILED" } });
+    }
+  }
+  return true;
+}
+
+export async function releaseExpired() {
+  const stale = await db.order.findMany({ where: { status: "PENDING_PAYMENT", reservedUntil: { lt: new Date() } }, include: { items: true }, take: 50 });
+  for (const o of stale) {
+    await db.$transaction(async (tx) => {
+      const mine = await tx.order.updateMany({ where: { id: o.id, status: "PENDING_PAYMENT" }, data: { status: "CANCELLED" } });
+      if (!mine.count) return;
+      for (const i of o.items) await tx.productVariant.update({ where: { id: i.variantId }, data: { stock: { increment: i.quantity } } });
+      if (o.couponId) await tx.coupon.update({ where: { id: o.couponId }, data: { usedCount: { decrement: 1 } } });
+      await tx.orderEvent.create({ data: { orderId: o.id, status: "CANCELLED", note: "Payment not received" } });
+    });
+  }
+  return stale.length;
+}
+
+
+===== src/server/pricing.ts =====
+
+// Pure money maths, integer paise. Displayed prices include GST.
+export type Line = { price: number; mrp: number; qty: number; taxBps: number };
+export type Coupon = { type: "PERCENT" | "FLAT" | "FREE_SHIPPING"; value: number; minOrderPaise: number; maxOffPaise: number | null };
+export type Zone = { pinPrefixes: string[]; feePaise: number; freeAbovePaise: number | null };
+
+export function findZone<Z extends Zone>(zones: Z[], pin: string): Z | null {
+  if (!/^[1-9]\d{5}$/.test(pin)) return null;
+  let best: Z | null = null, length = 0;
+  for (const z of zones) for (const p of z.pinPrefixes)
+    if (pin.startsWith(p) && p.length > length) [best, length] = [z, p.length];
+  return best;
+}
+
+export function totals(lines: Line[], coupon: Coupon | null, zone: Zone | null) {
+  const subtotal = lines.reduce((s, l) => s + l.price * l.qty, 0);
+  const saved = lines.reduce((s, l) => s + Math.max(l.mrp - l.price, 0) * l.qty, 0);
+  const applies = coupon !== null && subtotal > 0 && subtotal >= coupon.minOrderPaise;
+  let discount = 0;
+  if (applies && coupon.type !== "FREE_SHIPPING") {
+    discount = coupon.type === "PERCENT" ? Math.round((subtotal * coupon.value) / 10000) : coupon.value;
+    discount = Math.min(discount, coupon.maxOffPaise ?? subtotal, subtotal);
+  }
+  const net = subtotal - discount;
+  let shipping: number | null = null; // unknown until the PIN is serviceable
+  if (zone && subtotal > 0) {
+    const free = (applies && coupon.type === "FREE_SHIPPING") || (zone.freeAbovePaise !== null && net >= zone.freeAbovePaise);
+    shipping = free ? 0 : zone.feePaise;
+  }
+  // GST contained in the price, after spreading the discount across lines.
+  const tax = subtotal ? Math.round(lines.reduce((s, l) => s + ((l.price * l.qty * net) / subtotal) * (l.taxBps / (10000 + l.taxBps)), 0)) : 0;
+  return { subtotal, saved, discount, shipping, tax, total: net + (shipping ?? 0), applies };
+}
+
+
+===== src/server/settings-actions.ts =====
+
+"use server";
+import { revalidatePath } from "next/cache";
+import { redirect } from "next/navigation";
+import { db } from "./db";
+import { requireAdmin } from "./auth";
+import { siteFields } from "./site";
+
+const str = (f: FormData, k: string) => String(f.get(k) ?? "").trim();
+const num = (f: FormData, k: string) => Number(str(f, k));
+const bad = (error: string): never => redirect(`/admin/settings?error=${encodeURIComponent(error)}`);
+const done = () => revalidatePath("/", "layout");
+
+export async function saveSite(form: FormData) {
+  await requireAdmin();
+  const value = Object.fromEntries(Object.keys(siteFields).map((k) => [k, str(form, k).slice(0, 1000)]));
+  for (const k of ["heroImage", "logo"]) if (value[k] && !value[k].startsWith("https://")) bad("Image links must start with https://");
+  if (value.bannerLink && !/^\/(?!\/)/.test(value.bannerLink)) bad("The promotion link must start with /");
+  await db.siteSetting.upsert({ where: { key: "site" }, create: { key: "site", value }, update: { value } });
+  done();
+}
+
+export async function saveCoupon(form: FormData) {
+  await requireAdmin();
+  const code = str(form, "code").toUpperCase(), type = str(form, "type") as "PERCENT" | "FLAT" | "FREE_SHIPPING";
+  const value = Math.round(num(form, "value") * 100), ends = new Date(`${str(form, "ends")}T23:59:59+05:30`);
+  if (!/^[A-Z0-9]{3,30}$/.test(code) || !["PERCENT", "FLAT", "FREE_SHIPPING"].includes(type) || !(value >= 0) || (type === "PERCENT" && value > 10000) || !(ends > new Date())) bad("Check the coupon code, value and end date.");
+  const data = { type, value, endsAt: ends, minOrderPaise: Math.round(num(form, "min") * 100) || 0, maxOffPaise: Math.round(num(form, "cap") * 100) || null, usageLimit: num(form, "limit") || null, isActive: true };
+  await db.coupon.upsert({ where: { code }, create: { code, startsAt: new Date(), ...data }, update: data });
+  done();
+}
+
+export async function stopCoupon(id: string) {
+  await requireAdmin();
+  await db.coupon.update({ where: { id }, data: { isActive: false } });
+  done();
+}
+
+export async function saveZone(form: FormData) {
+  await requireAdmin();
+  const name = str(form, "name"), pinPrefixes = str(form, "prefixes").split(",").map((s) => s.trim()).filter((s) => /^\d{1,6}$/.test(s));
+  const feePaise = Math.round(num(form, "fee") * 100), codFeePaise = Math.round(num(form, "codFee") * 100), etaDays = Math.round(num(form, "days"));
+  if (!name || !pinPrefixes.length || !(feePaise >= 0) || !(codFeePaise >= 0) || !(etaDays > 0)) bad("Check the delivery zone.");
+  const data = { name, pinPrefixes, feePaise, codFeePaise, etaDays, codAllowed: form.has("cod"), freeAbovePaise: Math.round(num(form, "free") * 100) || null };
+  const old = await db.shippingZone.findFirst({ where: { name } });
+  if (old) await db.shippingZone.update({ where: { id: old.id }, data });
+  else await db.shippingZone.create({ data });
+  done();
+}
+
+export async function deleteZone(id: string) {
+  await requireAdmin();
+  await db.shippingZone.delete({ where: { id } });
+  done();
+}
+
+export async function saveTax(form: FormData) {
+  await requireAdmin();
+  const name = str(form, "name"), rateBps = Math.round(num(form, "rate") * 100);
+  if (!name || !str(form, "rate") || !(rateBps >= 0 && rateBps <= 10000)) bad("Check the tax name and rate.");
+  const data = { rateBps, hsnCode: str(form, "hsn") || null };
+  const tax = await db.taxClass.upsert({ where: { name }, create: { name, ...data }, update: data });
+  const category = str(form, "category");
+  if (category) await db.product.updateMany({ where: { categoryId: category }, data: { taxClassId: tax.id } });
+  done();
+}
+
+export async function saveCustomer(id: string, form: FormData) {
+  await requireAdmin();
+  const disabled = form.has("disabled"), name = str(form, "name");
+  if (!name) return;
+  const changed = await db.user.updateMany({ where: { id, role: "CUSTOMER" }, data: { name, phone: str(form, "phone") || null, disabledAt: disabled ? new Date() : null } });
+  if (changed.count && disabled) await db.session.deleteMany({ where: { userId: id } });
+  revalidatePath("/admin/customers");
+}
+
+
+===== src/server/signature.ts =====
+
+import { createHmac, timingSafeEqual } from "node:crypto";
+
+export function validSignature(payload: string, signature: string, secret: string) {
+  if (!secret) return false;
+  const want = Buffer.from(createHmac("sha256", secret).update(payload).digest("hex"));
+  const got = Buffer.from(signature);
+  return got.length === want.length && timingSafeEqual(got, want);
+}
+
+
+===== src/server/site.ts =====
+
+import { cache } from "react";
+import { db } from "./db";
+
+export const siteFields = { announcement: "Announcement bar", heading: "Hero headline", subheading: "Hero text", heroImage: "Hero image URL", banner: "Promotion text", bannerLink: "Promotion link", story: "Brand story", logo: "Logo image URL", email: "Contact email", phone: "Contact phone", address: "Business address" };
+export type Site = Partial<Record<keyof typeof siteFields, string>>;
+export const getSite = cache(async () => ((await db.siteSetting.findUnique({ where: { key: "site" } }))?.value ?? {}) as Site);
+
+
+===== src/server/status.ts =====
+
+import type { OrderStatus } from "@prisma/client";
+
+const flow: Partial<Record<OrderStatus, OrderStatus[]>> = {
+  PENDING_PAYMENT: ["CANCELLED"],
+  PLACED: ["PROCESSING", "CANCELLED"],
+  PAYMENT_CONFIRMED: ["PROCESSING", "CANCELLED"],
+  PROCESSING: ["SHIPPED", "CANCELLED"],
+  SHIPPED: ["OUT_FOR_DELIVERY"],
+  OUT_FOR_DELIVERY: ["DELIVERED"],
+  DELIVERED: ["REFUNDED"],
+};
+export const nextStatuses = (s: OrderStatus) => flow[s] ?? [];
+
+
+===== src/server/wishlist.ts =====
+
+"use server";
+import { revalidatePath } from "next/cache";
+import { db } from "./db";
+import { requireUser } from "./auth";
+
+export async function toggleWishlist(productId: string) {
+  const { id: userId } = await requireUser();
+  const key = { userId, productId };
+  const removed = await db.wishlistItem.deleteMany({ where: key });
+  if (!removed.count) await db.wishlistItem.upsert({ where: { userId_productId: key }, create: key, update: {} });
+  revalidatePath("/", "layout");
+}
+
+
+===== tests/pricing.test.ts =====
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { totals, findZone } from "../src/server/pricing.ts";
+
+const line = { price: 100000, mrp: 120000, qty: 2, taxBps: 1800 };
+const zone = { pinPrefixes: ["5"], feePaise: 9900, freeAbovePaise: 200000 };
+const coupon = { type: "PERCENT" as const, value: 1000, minOrderPaise: 0, maxOffPaise: 15000 };
+
+test("totals without coupon", () => {
+  const t = totals([line], null, zone);
+  assert.deepEqual([t.subtotal, t.saved, t.shipping, t.total, t.tax], [200000, 40000, 0, 200000, 30508]);
+});
+test("capped coupon can remove free delivery", () => {
+  const t = totals([line], coupon, zone);
+  assert.deepEqual([t.discount, t.shipping, t.total], [15000, 9900, 194900]);
+});
+test("minimum order, flat coupon, empty cart", () => {
+  assert.equal(totals([line], { ...coupon, minOrderPaise: 300000 }, zone).discount, 0);
+  assert.equal(totals([line], { ...coupon, type: "FLAT", value: 999999, maxOffPaise: null }, null).total, 0);
+  assert.equal(totals([], coupon, zone).total, 0);
+});
+test("longest PIN prefix wins", () => {
+  const near = { ...zone, pinPrefixes: ["560"] };
+  assert.equal(findZone([zone, near], "560001"), near);
+  assert.equal(findZone([zone], "110001"), null);
+  assert.equal(findZone([zone], "5600"), null);
+});
+
+
+===== tests/signature.test.ts =====
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
+import { validSignature } from "../src/server/signature.ts";
+
+test("accepts only the right signature", () => {
+  const good = createHmac("sha256", "secret").update("order_1|pay_1").digest("hex");
+  assert.ok(validSignature("order_1|pay_1", good, "secret"));
+  assert.ok(!validSignature("order_1|pay_2", good, "secret"));
+  assert.ok(!validSignature("order_1|pay_1", "bad", "secret"));
+  assert.ok(!validSignature("order_1|pay_1", good, ""));
+});
+
+
+===== tsconfig.json =====
+
+{"compilerOptions":{"target":"ES2022","lib":["dom","esnext"],"strict":true,"noEmit":true,"allowImportingTsExtensions":true,"module":"esnext","moduleResolution":"bundler","jsx":"preserve","esModuleInterop":true,"skipLibCheck":true,"isolatedModules":true,"incremental":true,"plugins":[{"name":"next"}],"paths":{"@/*":["./src/*"]}},"include":["next-env.d.ts","src/**/*.ts","src/**/*.tsx",".next/types/**/*.ts"],"exclude":["node_modules"]}
+
+
+===== vercel.json =====
+
+{"crons":[{"path":"/api/cron","schedule":"*/10 * * * *"}]}
